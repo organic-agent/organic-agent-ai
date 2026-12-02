@@ -22,7 +22,7 @@ VLM 이 짓는 자유 이름이고 사용자가 고친다. 근거: `docs/experim
   연사       E, 카메라 파티션 ∧ taken_at 순 창 ≤ 8 ∧ cos ≥ 0.96 → burst_id · burst_rank(연사 대표 0, rank_reason)
   추천 점수  (service/reco.py) 얼굴 값이 찬 갤러리만 → sub_scores.reco_base, 연사 대표도 컷 규격 점수 우선 (아래 "추천 기본 점수")
   구간       (service/segment.py) 시각이 90% 이상 있고 서로 다르면 → 시각순, 60초 넘게 쉰 곳에서 자름(최대 60구간).
-             0.5% 미만 구간(테스트 컷)만 공백이 짧은 이웃에 붙임. 시각이 없으면 → DINOv3 Ward 36묶음. 연사는 경계를 넘지 않음
+             0.5% 미만 구간(테스트 컷)만 공백이 짧은 이웃에 붙임. 시각이 없으면 → DINOv3 Ward 48묶음. 연사는 경계를 넘지 않음
   1층        (naming.name_concepts) 구간마다 대표 4장 2×2 타일 → Sonnet 한 호출로 "같은 컨셉끼리 묶고 이름"
              시간 모드 + conceptCount → "정확히 K개". 이미지 모드 + conceptCount → "K개라고 기억한다, 애매하면 나눠라"
              이름은 갤러리 안에서 서로 다르게(겹치면 " 2") — wes 가 1층을 이름으로 묶는다
@@ -137,7 +137,7 @@ score 가 쌓은 얼굴 값(눈 감김 · 웃음, score #164)을 순위로 바�
   1층 `concept_name` = wes `ConceptFolder`, 2층 `detail_name` = wes `DetailFolder`, 연사 `burst_id`·`burst_rank`, 임베딩 그룹 `embed_group_id`,
   파이프라인 버전 `pipeline_version`·`PIPELINE_VERSION`. Bedrock 프롬프트의 JSON 키는 `concepts[].segments` · `groups[].detail` 이다.
   로컬 캐시(`out/`)의 옛 키는 읽을 때 옮기고, 없어진 필드는 버린다(`repository/local.py`).
-- 손잡이(`config/settings.py`): 연사 0.96, 구간 공백 60초 · 구간 상한 60 · 타일 512 · 흡수 0.5% · 시각 비율 90% · 이미지 묶음 36, 그룹 거리 0.25(DINOv3),
+- 손잡이(`config/settings.py`): 연사 0.96, 구간 공백 60초 · 구간 상한 60 · 타일 512 · 흡수 0.5% · 시각 비율 90% · 이미지 묶음 48, 그룹 거리 0.25(DINOv3),
   커버리지 1.0 · 대표 1장 512px. 2층 값은 2026-12-02 사용자 정답("같아 보이면 한 폴더") 비교로 정했다. 연사 값은
   CLIP/DINOv2 시절 실측이라 DINOv3 기준 재측정 대상 — 결과의 `similarityProfile` 이 근거.
 
