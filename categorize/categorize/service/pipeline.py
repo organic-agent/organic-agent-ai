@@ -10,7 +10,7 @@
     추천 점수  얼굴 값(눈 감김 · 웃음) · 거름 · 연사 크기          → sub_scores.reco_base · reco_cut   (service/reco.py, 얼굴 값이 찬 갤러리만)
     구간       촬영 시각 공백(없으면 DINOv3 Ward)                  → segment.Segmentation   (service/segment.py)
     1층        구간 타일을 VLM 이 컨셉으로 묶고 이름                → naming.name_concepts   (conceptCount 는 선택)
-    2층        1층마다 concat(E ⊕ C) 평균연결 계층 클러스터       → embed_group_id (갤러리 전체에서 유일)
+    2층        1층마다 DINOv3(E) 평균연결 계층 클러스터           → embed_group_id (갤러리 전체에서 유일)
     → store.write_groups (pct · burst · embed_group · sub_scores 만 — subjects·clip_embedding 은 SCORE 의 것)
     → naming.name_details (1층별 2층 이름 · 최근접 · 검증) → concept_assignments
 
@@ -49,14 +49,6 @@ def percentile(values: list[float]) -> list[float]:
         ranks = np.argsort(np.argsort(arr[ok]))
         out[ok] = 100.0 * ranks / (ok.sum() - 1)
     return out.tolist()
-
-
-def concat_space(E: np.ndarray, C: np.ndarray) -> np.ndarray:
-    """DINOv3 ⊕ CLIP — 각 벡터를 정규화해 이어 붙이고 다시 정규화. 코사인 = 두 공간 코사인의 평균."""
-    def norm(M: np.ndarray) -> np.ndarray:
-        return M / np.clip(np.linalg.norm(M, axis=1, keepdims=True), 1e-8, None)
-    X = np.concatenate([norm(E), norm(C)], axis=1)
-    return X / np.linalg.norm(X, axis=1, keepdims=True)
 
 
 def _rep_key(a: PhotoAnalysis) -> tuple:
@@ -149,7 +141,7 @@ def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) 
     clips = data.clip_embeddings
     embs = data.embeddings
     if not embs:
-        # 로컬 데이터셋 모드 — 임베더가 없다. concat 이 CLIP 단독으로 퇴화하는 것을 감수한다.
+        # 로컬 데이터셋 모드 — 임베더가 없다. CLIP 이 DINOv3 자리를 대신하는 것을 감수한다.
         log.warning("[categorize] 갤러리 %s: 임베더 벡터가 없다 — CLIP 을 E 자리에 쓴다 (로컬 한정)", gallery)
         embs = clips
         result.embeddings_source = "clip"
@@ -164,7 +156,6 @@ def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) 
     ids = [r.photo_id for r in ordered]
     norm = lambda M: M / np.clip(np.linalg.norm(M, axis=1, keepdims=True), 1e-8, None)   # noqa: E731
     E = norm(np.stack([embs[i] for i in ids]))
-    C = np.stack([clips[i] for i in ids])
 
     ranked = all(r.quality_scored for r in ordered)
     if ranked:
@@ -194,7 +185,7 @@ def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) 
     result.segment_mode, result.segments = seg.mode, len(seg.units)
     result.similarity_profile = burst.similarity_profile(E, k.burst_window) if len(E) > 1 else {}
     result.elapsed_seconds = time.monotonic() - started
-    return Grouped(rows=ordered, X=concat_space(E, C), E=E, segmentation=seg), result
+    return Grouped(rows=ordered, E=E, segmentation=seg), result
 
 
 def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, llm,
@@ -217,7 +208,7 @@ def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, ll
         for i in members:
             concept_of_row[i] = unit_concept[u]
 
-    embed_group_ids = grouping.detail_groups(grouped.X, concept_of_row, k.group_distance, k.group_frag_share)
+    embed_group_ids = grouping.detail_groups(grouped.E, concept_of_row, k.group_distance, k.group_frag_share)
     for r, g in zip(grouped.rows, embed_group_ids):
         r.embed_group_id = int(g)
     store.write_groups(gallery, grouped.rows)

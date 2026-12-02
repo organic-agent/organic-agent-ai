@@ -1,4 +1,4 @@
-"""pipeline — 순수 로직(concat · 대표 순위)과 구간 → 1층 → 2층 → 이름 흐름. 갤러리는 한 번만 읽는다."""
+"""pipeline — 순수 로직(대표 순위)과 구간 → 1층 → 2층 → 이름 흐름. 갤러리는 한 번만 읽는다."""
 
 from __future__ import annotations
 
@@ -7,20 +7,11 @@ import numpy as np
 from categorize.domain.analysis import PhotoAnalysis
 from categorize.domain.photo import PhotoRef
 from categorize.service import pipeline
-from categorize.service.pipeline import assign_ranks, concat_space
+from categorize.service.pipeline import assign_ranks
 from tests.helpers import CountingStore, FakeLlm, unit, with_knobs, world
 
 
 # ── 순수 로직 ────────────────────────────────────────────────────────────────
-def test_concat_space_is_mean_of_cosines():
-    rng = np.random.default_rng(1)
-    E = np.stack([unit(rng.normal(size=8)) for _ in range(4)])
-    C = np.stack([unit(rng.normal(size=8)) for _ in range(4)])
-    X = concat_space(E, C)
-    np.testing.assert_allclose(np.linalg.norm(X, axis=1), 1.0, atol=1e-6)
-    np.testing.assert_allclose(X @ X.T, (E @ E.T + C @ C.T) / 2, atol=1e-5)
-
-
 def test_assign_ranks_puts_reason_in_sub_scores():
     rows = [PhotoAnalysis(photo_id="a", technical_pct=90, aesthetic_pct=50, sub_scores={"sharpness": 100.0}, burst_id=0),
             PhotoAnalysis(photo_id="b", technical_pct=10, aesthetic_pct=50, sub_scores={"sharpness": 10.0}, burst_id=0)]

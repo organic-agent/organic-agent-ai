@@ -26,15 +26,15 @@ VLM 이 짓는 자유 이름이고 사용자가 고친다. 근거: `docs/experim
   1층        (naming.name_concepts) 구간마다 대표 4장 2×2 타일 → Sonnet 한 호출로 "같은 컨셉끼리 묶고 이름"
              시간 모드 + conceptCount → "정확히 K개". 이미지 모드 + conceptCount → "K개라고 기억한다, 애매하면 나눠라"
              이름은 갤러리 안에서 서로 다르게(겹치면 " 2") — wes 가 1층을 이름으로 묶는다
-  2층        1층마다 X = normalize([normalize(E) ⊕ normalize(C)]) 평균연결 계층 클러스터, 거리 0.2 (과분할이면 올림)
+  2층        1층마다 DINOv3(E) 평균연결 계층 클러스터, 거리 0.25 (과분할이면 올림). CLIP 은 2층에 쓰지 않는다
              embed_group_id 는 갤러리 전체에서 유일, 1층을 넘지 않음
 → store.write_groups  (pct · burst · embed_group · sub_scores 만 — subjects · clip_embedding · pipeline_version 은 score 의 것)
-→ naming.name_details  1층마다 커버리지 85% 까지 대표 1~2장 + 1층 이름 → 2층 이름(1층당 한 호출, 동시에)
-                       나머지는 같은 1층 안 최근접. 그룹이 하나뿐인 1층은 호출 없이 "전체"
+→ naming.name_details  1층마다 모든 그룹의 대표 1장(512px) + 1층 이름 → 2층 이름(1층당 한 호출, 동시에)
+                       이미지 70장을 넘는 1층만 나머지를 같은 1층 안 최근접으로. 그룹이 하나뿐인 1층은 호출 없이 "전체"
 → store.write_assignments (concept_assignments, job_id 에 매달림)
 ```
 
-Bedrock 호출 = 1층 1회(이미지 ≤ 60, 타일 512px) + 2층 (그룹이 둘 이상인 1층 수)회(1층당 이미지 ≤ 15). 항상 갤러리 전체를 다시 계산한다.
+Bedrock 호출 = 1층 1회(이미지 ≤ 60, 타일 512px) + 2층 (그룹이 둘 이상인 1층 수)회(1층당 이미지 ≤ 70, 512px). 항상 갤러리 전체를 다시 계산한다.
 
 **순위는 화질 점수가 다 찬 뒤에(wes #274 2물결).** score 가 1단계(CLIP·피사체)와 2단계(화질 점수)로 나뉘면 폴더는 1단계만 기다린다.
 갤러리에 화질 점수(`quality_scored_at`, 옛 score 면 `technical_score`)가 덜 찬 사진이 한 장이라도 있으면 백분위·연사 대표 순위·
@@ -137,8 +137,8 @@ score 가 쌓은 얼굴 값(눈 감김 · 웃음, score #164)을 순위로 바�
   1층 `concept_name` = wes `ConceptFolder`, 2층 `detail_name` = wes `DetailFolder`, 연사 `burst_id`·`burst_rank`, 임베딩 그룹 `embed_group_id`,
   파이프라인 버전 `pipeline_version`·`PIPELINE_VERSION`. Bedrock 프롬프트의 JSON 키는 `concepts[].segments` · `groups[].detail` 이다.
   로컬 캐시(`out/`)의 옛 키는 읽을 때 옮기고, 없어진 필드는 버린다(`repository/local.py`).
-- 손잡이(`config/settings.py`): 연사 0.96, 구간 공백 60초 · 구간 상한 60 · 타일 512 · 흡수 0.5% · 시각 비율 90% · 이미지 묶음 36, 그룹 거리 0.2,
-  커버리지 0.85. 연사·그룹 값은
+- 손잡이(`config/settings.py`): 연사 0.96, 구간 공백 60초 · 구간 상한 60 · 타일 512 · 흡수 0.5% · 시각 비율 90% · 이미지 묶음 36, 그룹 거리 0.25(DINOv3),
+  커버리지 1.0 · 대표 1장 512px. 2층 값은 2026-12-02 사용자 정답("같아 보이면 한 폴더") 비교로 정했다. 연사 값은
   CLIP/DINOv2 시절 실측이라 DINOv3 기준 재측정 대상 — 결과의 `similarityProfile` 이 근거.
 
 설계 근거·역사는 `docs/photoselect/`(review-v3-design.md, plan-v3-folder-compare.md, pipeline-history.md).

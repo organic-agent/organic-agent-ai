@@ -20,11 +20,10 @@ if TYPE_CHECKING:
 
 @dataclass
 class Grouped:
-    """구간까지 끝난 갤러리 — naming 의 입력. [rows] · [X] · [E] 는 같은 순서(화면 순)다."""
+    """구간까지 끝난 갤러리 — naming 의 입력. [rows] · [E] 는 같은 순서(화면 순)다."""
 
     rows: list[PhotoAnalysis]   # 점수·벡터가 다 있는 사진, burst_id 채워짐 (embed_group_id 는 1층이 정해진 뒤)
-    X: np.ndarray               # concat(DINOv3 ⊕ CLIP) 정규화 공간 — 2층 그룹
-    E: np.ndarray               # DINOv3 정규화 — 이미지 모드 구간 · 빠진 구간 배정
+    E: np.ndarray               # DINOv3 정규화 — 연사 · 이미지 모드 구간 · 빠진 구간 배정 · 2층 그룹
     segmentation: "Segmentation"
 
 

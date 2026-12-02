@@ -63,23 +63,26 @@ class Knobs:
     reco_eye_risk: tuple[float, float, float, float] = (-3.86, 2.58, 1.96, -1.84)
 
     # ── 2층(1층 안의 임베딩 그룹) ──
-    #: concat(DINOv3⊕CLIP) 평균연결 계층 클러스터의 코사인 거리 임계. 갤러리 1 실측: 0.2 에서 촬영 세트와 일치.
-    group_distance: float = 0.2
-    #: 과분할 가드 — 1층 안 그룹 수가 n×이 값을 넘으면 임계를 올린다 (grouping.embed_groups).
+    #: DINOv3 평균연결 계층 클러스터의 코사인 거리 임계. 2026-12-02 사용자 정답("같아 보이면 한 폴더", 3갤러리 7컨셉 1,494장)으로
+    #: DINOv3⊕CLIP 0.2 와 그룹 수를 맞춰 비교하니 DINOv3 만이 덜 섞였다(7.4% 대 11.0%). 0.2 는 섞임이 비슷한데(5.8%) 폴더가 1.4~1.6배이고, 0.3 은 두 배 섞였다(12.2%).
+    group_distance: float = 0.25
+    #: 과분할 가드 — 1층 안 그룹 수가 n×이 값을 넘으면 임계를 올린다 (grouping.embed_groups). 12-02 3갤러리에서는 한 번도 켜지지 않았다.
     group_frag_share: float = 0.35
 
     # ── 이름(service/naming.py) ──
-    #: 2층 VLM 대상 — 1층마다 크기 내림차순으로 사진 커버리지가 이 값에 닿을 때까지. 나머지는 1층 안 최근접.
-    naming_coverage: float = 0.85
-    #: 2층 그룹 내 평균 중심 거리(spread)가 이보다 크면 대표를 2장(중심 최근접+최원점)으로.
-    naming_spread_extra: float = 0.12
-    #: 1층 하나에 보내는 2층 대표 이미지 상한 — 1층마다 호출 한 번.
-    naming_chunk: int = 15
+    #: 2층 VLM 대상 — 1층마다 크기 내림차순으로 사진 커버리지가 이 값에 닿을 때까지. 나머지는 1층 안 최근접 이름(→ 같은 폴더).
+    #: 1.0 = 모든 그룹에 이름. 0.85 일 때 최근접 이름이 작은 그룹을 큰 그룹 폴더에 넣어 섞임이 11.0% → 17.3% 로 늘었다(12-02).
+    naming_coverage: float = 1.0
+    #: 2층 그룹 내 평균 중심 거리(spread)가 이보다 크면 대표를 2장(중심 최근접+최원점)으로. inf = 늘 1장.
+    #: 모든 그룹에 이름을 붙이면서 비용을 지금 수준으로 묶으려고 1장 · 512px 로 줄였다(12-02 확인 3회: 2층 비용 갤러리당 $0.103 → $0.100, 섞임 17.3% → 6.0%).
+    naming_spread_extra: float = float("inf")
+    #: 1층 하나에 보내는 2층 대표 이미지 상한 — 1층마다 호출 한 번. Bedrock 한 요청 이미지 80장 안(실측).
+    naming_chunk: int = 70
     #: 1층별 2층 호출을 동시에 보내는 수. 1 이면 직렬(스로틀 때 되돌리는 손잡이).
     naming_parallel: int = 4
     naming_max_tokens: int = 4096
     #: VLM에 보내는 2층 대표 JPEG 긴 변.
-    naming_image_long_edge: int = 768
+    naming_image_long_edge: int = 512
 
 
 @dataclass(frozen=True)

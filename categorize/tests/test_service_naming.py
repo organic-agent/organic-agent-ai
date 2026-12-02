@@ -21,7 +21,7 @@ def _details(w, grouped, unit_concept, concepts, llm, settings=None, store=None)
     for u, members in enumerate(grouped.segmentation.units):
         for i in members:
             concept_of_row[i] = unit_concept[u]
-    ids = grouping.detail_groups(grouped.X, concept_of_row, settings.knobs.group_distance)
+    ids = grouping.detail_groups(grouped.E, concept_of_row, settings.knobs.group_distance)
     for r, g in zip(grouped.rows, ids):
         r.embed_group_id = int(g)
     return name_details(store or w.store, "g", grouped, concepts, concept_of_row, settings, llm), concept_of_row
