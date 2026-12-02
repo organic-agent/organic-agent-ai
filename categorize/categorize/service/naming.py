@@ -206,14 +206,14 @@ def name_concepts(store: Store, gallery: str, grouped: Grouped, settings: Settin
 class _EmbedGroup:
     embed_group_id: int
     members: list[int]              # 행 인덱스
-    centroid: np.ndarray            # concat 공간, 정규화됨
+    centroid: np.ndarray            # DINOv3 공간, 정규화됨
     sample_row: int                 # 중심 최근접
     far_sample_row: int             # 중심에서 가장 먼 멤버 — spread 클 때 두 번째 대표
     spread: float                   # 그룹 내 평균 중심 거리(1-cos)
 
 
 def _build_embed_groups(members_by_group: dict[int, list[int]], X: np.ndarray) -> list[_EmbedGroup]:
-    """크기 내림차순. 대표 = concat 공간에서 그룹 중심에 가장 가까운 사진."""
+    """크기 내림차순. 대표 = DINOv3 공간에서 그룹 중심에 가장 가까운 사진."""
     out = []
     for gid, members in members_by_group.items():
         c = X[members].mean(axis=0)
@@ -242,7 +242,7 @@ def name_details(store: Store, gallery: str, grouped: Grouped, concepts: list[Co
                  settings: Settings, llm: LlmClient, job_id: int | None = None) -> dict:
     """1층마다 2층 이름 → concept_assignments. rows 의 embed_group_id 는 채워져 있어야 한다(1층 안에서 전역 유일)."""
     k = settings.knobs
-    rows, X = grouped.rows, grouped.X
+    rows, X = grouped.rows, grouped.E
 
     by_concept: dict[int, dict[int, list[int]]] = {}
     for i, r in enumerate(rows):
