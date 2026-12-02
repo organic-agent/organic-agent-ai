@@ -41,6 +41,8 @@ def handler(event: dict, context) -> dict:
     job_id = int(event["jobId"]) if event.get("jobId") is not None else None
     fault.maybe_exit(f"categorize gallery={gallery_id} jobId={job_id}")
     concept_count = int(event["conceptCount"]) if event.get("conceptCount") else None
+    # wes `AiTaskDto.Categorize.requireScore` — false 일 때만 점수 없는 사진도 읽는다. 키가 없으면 옛 계약(점수 있는 사진만).
+    require_score = event.get("requireScore") is not False
 
     return job.run(
         gallery_id=gallery_id,
@@ -48,4 +50,5 @@ def handler(event: dict, context) -> dict:
         job_id=job_id,
         llm=bedrock.bedrock_client(_SETTINGS),
         concept_count=concept_count,
+        require_score=require_score,
     )

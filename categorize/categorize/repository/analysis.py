@@ -127,7 +127,7 @@ class DbStore:
         return out
 
     # ── analysis + vectors ──
-    def read_gallery(self, gallery: str) -> GalleryRead:
+    def read_gallery(self, gallery: str, require_score: bool = True) -> GalleryRead:
         """분석 행과 벡터 두 종류를 **한 쿼리**로. embedding_model 이 섞여 있으면 실패한다 — 다른 공간의 코사인은 무의미."""
         cols = ", ".join(f"a.{f}" for f in self.ANALYSIS_FIELDS)
         # 바이너리로 받는다 — 텍스트면 7천 장 × 768차원 × 2종(≈ 1,100만 개 수)을 문자열로 보내고 파이썬에서 다시 풀어
@@ -155,7 +155,7 @@ class DbStore:
             if clip is not None:
                 clips[photo_id] = np.asarray(clip, dtype=np.float32)
             d = dict(zip(("photo_id",) + self.ANALYSIS_FIELDS, r[:1 + n_cols]))
-            if d["pipeline_version"] is None:
+            if d["pipeline_version"] is None and require_score:   # 점수 없이 폴더를 만들 때(wes requireScore=false)는 벡터만 있어도 읽는다
                 continue
             d["photo_id"] = photo_id
             d["sub_scores"] = dict(d["sub_scores"] or {})

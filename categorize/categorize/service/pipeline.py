@@ -127,17 +127,20 @@ def rank(store: Store, gallery: str, settings: Settings | None = None) -> dict:
     return {"gallery": gallery, "mode": "rank", "ranked": len(rows), "pending": 0, "elapsedSeconds": elapsed}
 
 
-def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) -> tuple[Grouped, CategorizeResult]:
+def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings,
+          require_score: bool = True) -> tuple[Grouped, CategorizeResult]:
     """백분위 · 연사 · 구간을 계산한다. 저장하지 않는다 — embed_group_id 는 1층이 정해진 뒤에 매긴다."""
     started = time.monotonic()
     k = settings.knobs
     result = CategorizeResult(gallery=gallery)
 
-    data = store.read_gallery(gallery)
+    data = store.read_gallery(gallery, require_score=require_score)
     # 운영 7,189장에서 START→그룹 적재가 45.8s 인데 로그가 없어 읽기/계산을 못 나눴다(#111) — 단계별 소요를 남긴다.
     log.info("[categorize] 갤러리 %s 읽기: %d행 · dinov3 %d · clip %d · %.1fs",
              gallery, len(data.rows), len(data.embeddings), len(data.clip_embeddings), time.monotonic() - started)
-    scored = {r.photo_id: r for r in data.rows if r.pipeline_version == PIPELINE_VERSION}
+    # 폴더(1층 · 2층 · 연사)는 DINOv3 · 촬영 시각 · 미리보기만 쓴다 — require_score=False 면 점수(CLIP) 없는 사진도 받는다(wes PIPE 두 갈래).
+    scored = {r.photo_id: r for r in data.rows
+              if r.pipeline_version == PIPELINE_VERSION or (not require_score and r.pipeline_version is None)}
     clips = data.clip_embeddings
     embs = data.embeddings
     if not embs:
@@ -146,7 +149,7 @@ def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) 
         embs = clips
         result.embeddings_source = "clip"
 
-    ordered_refs = [r for r in refs if r.photo_id in scored and r.photo_id in embs and r.photo_id in clips]
+    ordered_refs = [r for r in refs if r.photo_id in scored and r.photo_id in embs and (r.photo_id in clips or not require_score)]
     missing = len(refs) - len(ordered_refs)
     if missing:
         log.warning("[categorize] 갤러리 %s: 점수나 벡터가 없는 사진 %d장은 제외 — SCORE·임베더가 먼저다", gallery, missing)
@@ -189,13 +192,15 @@ def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) 
 
 
 def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, llm,
-        job_id: int | None = None, concept_count: int | None = None) -> dict:
-    """구간 → 1층(VLM) → 2층 그룹 저장 → 2층 이름. llm 이 None 이면 구간 = 1층, 이름은 skipped."""
+        job_id: int | None = None, concept_count: int | None = None, require_score: bool = True) -> dict:
+    """구간 → 1층(VLM) → 2층 그룹 저장 → 2층 이름. llm 이 None 이면 구간 = 1층, 이름은 skipped.
+
+    require_score=False 면 점수(CLIP)가 아직 없는 사진도 폴더에 넣는다. 순위는 비워 두고 rank 모드가 화질 점수 뒤에 채운다."""
     from categorize.service import naming
 
     started = time.monotonic()
     k = settings.knobs
-    grouped, result = group(store, gallery, refs, settings)
+    grouped, result = group(store, gallery, refs, settings, require_score=require_score)
     units = grouped.segmentation.units
 
     if llm is not None:

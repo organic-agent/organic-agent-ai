@@ -126,9 +126,9 @@ class CountingStore:
         self.reads = 0
         self.preview_calls: list[list[str]] = []
 
-    def read_gallery(self, gallery):
+    def read_gallery(self, gallery, require_score=True):
         self.reads += 1
-        return self.inner.read_gallery(gallery)
+        return self.inner.read_gallery(gallery, require_score=require_score)
 
     def preview_paths(self, gallery, photo_ids):
         self.preview_calls.append(list(photo_ids))

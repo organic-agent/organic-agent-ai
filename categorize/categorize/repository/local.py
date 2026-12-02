@@ -70,8 +70,8 @@ class LocalStore:
     def read_clip_embeddings(self, gallery: str) -> tuple[list[str], np.ndarray]:
         return self._read_npy(gallery, "clip_embeddings")
 
-    def read_gallery(self, gallery: str) -> GalleryRead:
-        rows = [r for r in self.read_analysis(gallery) if r.pipeline_version]
+    def read_gallery(self, gallery: str, require_score: bool = True) -> GalleryRead:
+        rows = [r for r in self.read_analysis(gallery) if r.pipeline_version or not require_score]
         emb_ids, E = self.read_embeddings(gallery)
         clip_ids, C = self.read_clip_embeddings(gallery)
         return GalleryRead(rows=rows,

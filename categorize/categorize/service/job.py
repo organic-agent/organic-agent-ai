@@ -23,7 +23,7 @@ log = logging.getLogger(__name__)
 
 
 def run(gallery_id: int, settings: Settings | None = None, job_id: int | None = None,
-        llm=None, limit: int | None = None, concept_count: int | None = None) -> dict:
+        llm=None, limit: int | None = None, concept_count: int | None = None, require_score: bool = True) -> dict:
     started = time.monotonic()
     settings = settings or Settings.from_env()
     if llm is None and job_id is not None:
@@ -37,7 +37,7 @@ def run(gallery_id: int, settings: Settings | None = None, job_id: int | None = 
                 raise RuntimeError(f"갤러리 {gallery_id} 에 미리보기 있는 사진이 없다 — embedder 가 먼저다")
             store = DbStore(settings, conn)
             result = pipeline.run(store, str(gallery_id), refs, settings, llm, job_id=job_id,
-                                  concept_count=concept_count)
+                                  concept_count=concept_count, require_score=require_score)
         except BaseException as exc:  # noqa: BLE001 — SystemExit 포함, 잡에 실패를 남긴다
             if job_id is not None:
                 jobs.fail(conn, job_id, f"{type(exc).__name__}: {exc}")
