@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections.abc import Iterator
 from typing import Protocol
 
 import numpy as np
@@ -67,4 +68,7 @@ class Store(Protocol):
                           rows: list[ConceptAssignment]) -> None: ...
     def preview_paths(self, gallery: str, photo_ids: list[str]) -> dict[str, str]:
         """대표 사진들의 로컬 JPEG 경로. 없는 사진은 빠진다 — 호출자가 nearest 배정으로 넘긴다."""
+        ...
+    def iter_preview_paths(self, gallery: str, photo_ids: list[str]) -> Iterator[tuple[str, str]]:
+        """preview_paths 와 같은 사진을 준비되는 대로 (사진, 경로) 하나씩. 1층 타일이 받기와 겹치려고 쓴다."""
         ...

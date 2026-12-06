@@ -24,6 +24,7 @@ VLM 이 짓는 자유 이름이고 사용자가 고친다. 근거: `docs/experim
   구간       (service/segment.py) 시각이 80% 이상 있고 서로 다르면 → 시각순, 60초 넘게 쉰 곳에서 자름(최대 60구간).
              0.5% 미만 구간(테스트 컷)만 공백이 짧은 이웃에 붙임. 시각이 없으면 → DINOv3 Ward 48묶음. 연사는 경계를 넘지 않음
   1층        (naming.name_concepts) 구간마다 대표 4장 2×2 타일 → Sonnet 한 호출로 "같은 컨셉끼리 묶고 이름"
+             타일은 미리보기를 받는 대로, 구간의 4장이 다 오면 바로 만든다(동시 4) — 받기와 타일이 겹친다
              시간 모드 + conceptCount → "정확히 K개". 이미지 모드 + conceptCount → "K개라고 기억한다, 애매하면 나눠라"
              이름은 갤러리 안에서 서로 다르게(겹치면 " 2") — wes 가 1층을 이름으로 묶는다
   2층        1층마다 DINOv3(E) 평균연결 계층 클러스터, 거리 0.25 (과분할이면 올림). CLIP 은 2층에 쓰지 않는다
@@ -65,16 +66,16 @@ categorize/
 │   ├── service/             job.py(잡: 대상 조회 → pipeline → 실패면 error. 상태 전이는 wes #95)
 │   │                        pipeline.py(백분위 · 연사 · 구간 → 1층 → 2층 그룹 → write_groups → 2층 이름)
 │   │                        segment.py(1층 구간 — 시각 공백, 없으면 DINOv3 Ward)
-│   │                        naming.py(① 구간 타일 → 컨셉 묶기·이름 ② 1층별 2층 이름 · 최근접 · 검증 → write_assignments)
+│   │                        naming.py(① 구간 타일(받기와 겹침) → 컨셉 묶기·이름 ② 1층별 2층 이름 · 최근접 · 검증 → write_assignments)
 │   │                        burst.py(연사 union-find — 카메라 파티션 ∧ 순서 창 ∧ 코사인) · grouping.py(1층별 평균연결 계층 클러스터)
 │   ├── domain/              photo.py(PhotoRef) · analysis.py(PhotoAnalysis · ConceptAssignment · GalleryRead · Store 프로토콜)
 │   │                        run.py(Grouped · CategorizeResult) — 로직 없음
 │   ├── repository/          connection.py(접속) · analysis.py(DbStore — read_gallery 한 쿼리 · write_groups · write_assignments ·
-│   │                        preview_paths 배치 SELECT+병렬 다운로드) · local.py(LocalStore, out/v3/) · photos.py(load_db · load_local)
+│   │                        preview_paths · iter_preview_paths 배치 SELECT+병렬 다운로드, 받는 대로 내놓음) · local.py(LocalStore, out/v3/) · photos.py(load_db · load_local)
 │   │                        jobs.py(fail 하나 — analysis_jobs.error) · storage.py(S3 미리보기, 풀 = 스레드 수)
 │   ├── infrastructure/      bedrock.py(LlmClient 프로토콜 · BedrockClient.complete_json — JSON 스키마 강제, 텍스트+이미지 블록 · jpeg_bytes)
 │   └── config/              settings.py(Settings · Knobs · LlmKnobs · PIPELINE_VERSION)
-├── tests/                   층별 파일(test_service_* · test_repository_* · test_controller_handler · test_boundaries) — pytest 72.
+├── tests/                   층별 파일(test_service_* · test_repository_* · test_controller_handler · test_boundaries) — pytest 75.
 │                            helpers.py(합성 갤러리 · FakeLlm) · db_fakes.py(커넥션 가짜). 모델 없음 · torch 미import 를 테스트로 고정
 ├── Dockerfile · deploy.sh   컨테이너 Lambda (torch 없음, 작다) · ECR 푸시 + update-function-code
 └── requirements.txt · pyproject.toml

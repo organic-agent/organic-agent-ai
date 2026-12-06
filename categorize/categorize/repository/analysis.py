@@ -19,7 +19,8 @@ import json
 import logging
 import math
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -91,18 +92,22 @@ class DbStore:
 
         preview_key 는 SELECT 한 번으로 모아 받고, 다운로드는 스레드풀로 겹친다. 사진마다 SELECT + GET 을 직렬로 하면
         대표 240장에 10~25초가 들었다 — 왕복 지연이 곧 시간이라 병렬이 답이다. 실패한 사진은 결과에서 빠질 뿐이다."""
+        return dict(self.iter_preview_paths(gallery, photo_ids))
+
+    def iter_preview_paths(self, gallery: str, photo_ids: list[str]) -> Iterator[tuple[str, str]]:
+        """preview_paths 와 같은 사진을 받는 대로 (사진, 경로) 하나씩 내놓는다 — 받기와 그 뒤 계산(1층 타일)을 겹치려고.
+        이미 있는 파일이 먼저, 나머지는 다운로드가 끝난 순서. 실패한 사진은 나오지 않는다."""
         dest_dir = Path(self._settings.work_dir) / str(gallery)
-        out: dict[str, str] = {}
         need: list[str] = []
         for pid in photo_ids:
             dest = dest_dir / f"{pid}.jpg"
             if dest.is_file() and dest.stat().st_size > 0:
-                out[pid] = str(dest)
+                yield pid, str(dest)
             else:
                 need.append(pid)
         if not need or not self._settings.s3_bucket:
             log.info("[timing] 미리보기: 요청 %d장 · 모두 이미 있음", len(photo_ids))
-            return out
+            return
         t_sel = time.monotonic()
         with self.conn.cursor() as cur:
             cur.execute(
@@ -112,7 +117,7 @@ class DbStore:
             keys = {str(photo_id): key for photo_id, key in cur.fetchall()}
         t_get = time.monotonic()
         if not keys:
-            return out
+            return
         if self._storage is None:
             from categorize.repository.storage import PreviewStorage
             self._storage = PreviewStorage(self._settings.s3_bucket, max_concurrency=PREVIEW_DOWNLOAD_WORKERS)
@@ -126,12 +131,12 @@ class DbStore:
                 return pid, None
 
         with ThreadPoolExecutor(max_workers=min(PREVIEW_DOWNLOAD_WORKERS, len(keys))) as pool:
-            for pid, path in pool.map(fetch, list(keys)):
+            for done in as_completed([pool.submit(fetch, pid) for pid in keys]):
+                pid, path = done.result()
                 if path is not None:
-                    out[pid] = path
+                    yield pid, path
         log.info("[timing] 미리보기: 요청 %d장 · 이미 있음 %d · 경로 SELECT %.2fs · S3 받기 %d장 %.2fs",
                  len(photo_ids), len(photo_ids) - len(need), t_get - t_sel, len(keys), time.monotonic() - t_get)
-        return out
 
     # ── analysis + vectors ──
     def read_gallery(self, gallery: str, require_score: bool = True) -> GalleryRead:

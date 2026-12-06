@@ -6,6 +6,7 @@ DB 없이 데이터셋으로 돌릴 때(`--local`)와 테스트가 쓴다. 로�
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import asdict, fields
 from pathlib import Path
 
@@ -44,6 +45,9 @@ class LocalStore:
             return {}
         found = {pid: self.dataset_root / pid for pid in photo_ids}
         return {pid: str(p) for pid, p in found.items() if p.is_file()}
+
+    def iter_preview_paths(self, gallery: str, photo_ids: list[str]) -> Iterator[tuple[str, str]]:
+        yield from self.preview_paths(gallery, photo_ids).items()
 
     def _dir(self, gallery: str) -> Path:
         d = self.root / "v3" / gallery.replace("/", "__")
