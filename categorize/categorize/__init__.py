@@ -13,7 +13,7 @@ embedder·score 와 같은 층 구조(#131): controller → service → reposito
     infrastructure/bedrock  BedrockClient.complete_json (JSON 스키마 강제, 이미지 블록)
     config/settings         Settings · Knobs · LlmKnobs · PIPELINE_VERSION
 
-입력은 전부 DB 에 저장된 것이다 — embedder 의 embedding, score 의 sub_scores·subjects·clip_embedding·pipeline_version.
+입력은 전부 DB 에 저장된 것이다 — embedder 의 embedding, score 의 sub_scores·subjects·pipeline_version.
 실제 폴더(concept_folders/detail_folders)는 wes 가 concept_assignments 를 읽어 만든다(POST /concept-folders/ai).
 score 와 공유하는 계약: PIPELINE_VERSION · photo_analysis 컬럼 경계 (config/settings.py 머리말).
 """

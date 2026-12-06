@@ -51,11 +51,11 @@ class ConceptAssignment:
 
 @dataclass
 class GalleryRead:
-    """갤러리 한 번 읽기 — score 가 지난 분석 행과 벡터 두 종류. 파이프라인 한 실행에 한 번만 만든다."""
+    """갤러리 한 번 읽기 — score 가 지난 분석 행과 벡터. 파이프라인 한 실행에 한 번만 만든다."""
 
     rows: list[PhotoAnalysis]                 # pipeline_version 있는 행, 화면 순(display_order, id)
     embeddings: dict[str, np.ndarray]         # DINOv3 — 없으면 빈 dict(로컬 데이터셋 모드)
-    clip_embeddings: dict[str, np.ndarray]    # CLIP ViT-L/14
+    clip_embeddings: dict[str, np.ndarray]    # CLIP ViT-L/14 — 로컬 데이터셋 모드에서만(DB 는 저장하지 않는다, wes V54)
 
 
 # ── 인터페이스 ───────────────────────────────────────────────────────────────
