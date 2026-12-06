@@ -213,10 +213,13 @@ def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, ll
         for i in members:
             concept_of_row[i] = unit_concept[u]
 
+    t_g = time.monotonic()
     embed_group_ids = grouping.detail_groups(grouped.E, concept_of_row, k.group_distance, k.group_frag_share)
     for r, g in zip(grouped.rows, embed_group_ids):
         r.embed_group_id = int(g)
+    t_w = time.monotonic()
     store.write_groups(gallery, grouped.rows)
+    log.info("[timing] 갤러리 %s 2층 묶기 %.2fs · 그룹 적재 %.2fs", gallery, t_w - t_g, time.monotonic() - t_w)
     result.embed_groups = grouping.group_profile(embed_group_ids)
     result.concepts = summary
 

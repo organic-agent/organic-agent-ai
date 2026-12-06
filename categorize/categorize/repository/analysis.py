@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -100,13 +101,16 @@ class DbStore:
             else:
                 need.append(pid)
         if not need or not self._settings.s3_bucket:
+            log.info("[timing] 미리보기: 요청 %d장 · 모두 이미 있음", len(photo_ids))
             return out
+        t_sel = time.monotonic()
         with self.conn.cursor() as cur:
             cur.execute(
                 "SELECT id, preview_key FROM photos WHERE id = ANY(%s) AND deleted_at IS NULL AND preview_key IS NOT NULL",
                 ([int(pid) for pid in need],),
             )
             keys = {str(photo_id): key for photo_id, key in cur.fetchall()}
+        t_get = time.monotonic()
         if not keys:
             return out
         if self._storage is None:
@@ -125,6 +129,8 @@ class DbStore:
             for pid, path in pool.map(fetch, list(keys)):
                 if path is not None:
                     out[pid] = path
+        log.info("[timing] 미리보기: 요청 %d장 · 이미 있음 %d · 경로 SELECT %.2fs · S3 받기 %d장 %.2fs",
+                 len(photo_ids), len(photo_ids) - len(need), t_get - t_sel, len(keys), time.monotonic() - t_get)
         return out
 
     # ── analysis + vectors ──
