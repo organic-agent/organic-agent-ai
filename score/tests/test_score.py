@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import sys
 import types
 from pathlib import Path
@@ -257,6 +258,112 @@ def test_decode_prefetch_threads_give_same_result_and_keep_order(tmp_path, fake_
     assert fake_runners.batch_sizes == [4, 5, 3]
     ids, _ = store.read_clip_embeddings("g")   # 깨진 장은 _world 가 미리 넣어 둔 옛 벡터가 남는다 — 그것만 빼고 순서 비교
     assert [i for i in ids if i != broken.photo_id] == [r.photo_id for r in refs if r is not broken]
+
+
+def _count_measures(monkeypatch):
+    """준비(1024 디코드)가 사진마다 몇 번 돌았는지 센다 — 경로별."""
+    counts: dict[str, int] = {}
+    original = pipeline.load_image
+
+    def load_image(path, *a, **kw):
+        counts[str(path)] = counts.get(str(path), 0) + 1
+        return original(path, *a, **kw)
+
+    monkeypatch.setattr(pipeline, "load_image", load_image)
+    return counts
+
+
+def _carry_settings(settings):
+    return Settings(out_root=settings.out_root, dataset_root=settings.dataset_root,
+                    knobs=Knobs(write_batch=4, clip_batch=2, decode_workers=3))
+
+
+def test_next_batch_prep_is_started_during_this_batch_and_used_once(tmp_path, fake_runners, monkeypatch):
+    """③: 다음 배치를 알려 주면 이번 배치 끝 무렵 그 첫 두 묶음(clip_batch 2 × 앞서 준비 2)을 미리 준비하고, 다음 호출이 그것을
+    꺼내 쓴다. 사진마다 준비는 한 번이고, 배치 안 묶음 구성은 그대로다."""
+    store, refs, _, settings = _world(tmp_path, n=12)
+    settings = _carry_settings(settings)
+    scorer = pipeline.Scorer(settings)
+    counts = _count_measures(monkeypatch)
+    first, second = refs[:6], refs[6:]
+
+    a = pipeline.run(store, "g", first, settings, force=True, scorer=scorer, peek_next=lambda: second)
+    assert set(scorer._carry) == {r.photo_id for r in second[:4]}
+    b = pipeline.run(store, "g", second, settings, force=True, scorer=scorer)
+
+    assert a["processed"] == b["processed"] == 6 and a["failed"] == b["failed"] == []
+    assert a["perStageSeconds"]["carried"] == 0 and b["perStageSeconds"]["carried"] == 4
+    assert fake_runners.batch_sizes == [2, 2, 2, 2, 2, 2]
+    assert sorted(counts.values()) == [1] * 12          # 미리 한 준비를 다시 하지 않는다
+    assert scorer._carry == {}
+    scorer.close()
+
+
+def test_carried_prep_is_dropped_when_the_next_call_is_another_batch_or_stage(tmp_path, fake_runners, monkeypatch):
+    store, refs, _, settings = _world(tmp_path, n=12)
+    settings = _carry_settings(settings)
+    scorer = pipeline.Scorer(settings)
+    first, promised, actual = refs[:4], refs[4:8], refs[8:]
+
+    pipeline.run(store, "g", first, settings, force=True, scorer=scorer, peek_next=lambda: promised)
+    assert set(scorer._carry) == {r.photo_id for r in promised}
+    other = pipeline.run(store, "g", actual, settings, force=True, scorer=scorer)
+    assert other["processed"] == 4 and other["perStageSeconds"]["carried"] == 0 and scorer._carry == {}
+
+    pipeline.run(store, "g", first, settings, force=True, scorer=scorer, peek_next=lambda: promised)
+    quality = pipeline.run(store, "g", promised, replace(settings, knobs=replace(settings.knobs, split=True)), force=True,
+                           scorer=scorer, stage=pipeline.STAGE_QUALITY)
+    assert quality["processed"] == 4 and scorer._carry == {}   # 2단계는 미리 한 준비를 쓰지 않고 버린다
+    scorer.close()
+
+
+def test_no_carry_until_the_next_batch_is_known_and_none_without_prefetch_threads(tmp_path, fake_runners):
+    store, refs, _, settings = _world(tmp_path, n=8)
+    carry_settings = _carry_settings(settings)
+    scorer = pipeline.Scorer(carry_settings)
+    pipeline.run(store, "g", refs[:4], carry_settings, force=True, scorer=scorer, peek_next=lambda: None)
+    assert scorer._carry == {}
+    scorer.close()
+
+    serial = pipeline.Scorer(settings)                    # decode_workers 0(Lambda) — 준비 스레드가 없으면 미리 하지 않는다
+    result = pipeline.run(store, "g", refs[:4], settings, force=True, scorer=serial, peek_next=lambda: refs[4:])
+    assert result["processed"] == 4 and serial._carry == {}
+
+
+def test_worker_peek_hands_over_the_next_batch_only_when_downloaded_and_same_stage():
+    from concurrent.futures import Future
+
+    from score.service import worker as gpu_worker
+
+    refs = _refs(1, 2)
+    lane = SimpleNamespace(stage=pipeline.STAGE_FULL)
+    waiting = Future()
+    assert gpu_worker._peek(waiting, lane, pipeline.STAGE_FULL)() is None          # 아직 내려받는 중
+    assert gpu_worker._peek(None, lane, pipeline.STAGE_FULL)() is None
+    done = Future()
+    done.set_result(refs)
+    assert gpu_worker._peek(done, lane, pipeline.STAGE_FULL)() == refs
+    lane.stage = pipeline.STAGE_QUALITY                                              # 다음이 2단계 배치면 미리 하지 않는다
+    assert gpu_worker._peek(done, lane, pipeline.STAGE_FULL)() is None
+    failed = Future()
+    failed.set_exception(RuntimeError("s3"))
+    assert gpu_worker._peek(failed, SimpleNamespace(stage=pipeline.STAGE_FULL), pipeline.STAGE_FULL)() is None
+
+
+def test_gpu_worker_hands_the_other_lanes_batch_to_the_scorer(fake_worker, monkeypatch):
+    w = fake_worker
+    w["queue"] = [_refs(1, 2), _refs(3, 4)]
+    seen = []
+    original = w["module"].pipeline.run
+
+    def run(store, gallery, refs, settings, force=False, scorer=None, **kw):
+        seen.append(kw.get("peek_next"))
+        return original(store, gallery, refs, settings, force=force, scorer=scorer, **kw)
+
+    monkeypatch.setattr(w["module"].pipeline, "run", run)
+    w["module"].loop(w["settings"], stop_on_idle=False, max_batches=2)
+
+    assert len(seen) == 2 and all(callable(p) for p in seen)
 
 
 def test_arniqa_batches_group_by_shape_and_keep_order(tmp_path):
@@ -517,7 +624,7 @@ def fake_worker(monkeypatch, tmp_path):
     monkeypatch.setattr(gpu_worker, "DbStore", Store)
     monkeypatch.setattr(gpu_worker, "PreviewStorage", lambda bucket: None)
     monkeypatch.setattr(gpu_worker, "download_previews", lambda storage, refs, d, workers=8, missing=None: refs)
-    monkeypatch.setattr(gpu_worker.pipeline, "Scorer", lambda settings: SimpleNamespace(warm_up=lambda: 0.0))
+    monkeypatch.setattr(gpu_worker.pipeline, "Scorer", lambda settings: SimpleNamespace(warm_up=lambda: 0.0, close=lambda: None))
     monkeypatch.setattr(gpu_worker.pipeline, "run", run)
     monkeypatch.setattr(gpu_worker, "stop_self", lambda: state.__setitem__("stopped", state["stopped"] + 1) or True)
     monkeypatch.setattr(gpu_worker.time, "sleep", lambda s: None)

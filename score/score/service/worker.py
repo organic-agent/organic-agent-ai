@@ -13,6 +13,10 @@
 갤러리를 배정받지 않는다 — 임베딩이 끝난 사진이면 누구 것이든 집는다. 그래서 인스턴스 2대가 한 갤러리를 나눠 먹어도,
 한 대가 두 갤러리를 섞어 먹어도 된다. 켜는 것·폴백 결정은 wes 의 몫이고, 워커는 켜지면 일하고 없으면 끈다.
 
+다음 배치 미리 준비(③): 다른 레인이 다음 배치를 다 내려받았으면(Future 가 끝났으면) 지금 배치를 계산하는 Scorer 가 그
+배치의 첫 묶음 준비(디코드 · 화질 지표 · 얼굴 찾기 · 전처리)를 지금 배치의 끝 무렵에 미리 건다(`_peek`). 전에는 배치마다 준비를
+처음부터 시작해 첫 묶음이 준비될 때까지 GPU 가 놀았다. 두 배치의 단계가 다르면 미리 하지 않는다.
+
 실패 처리: 배치 처리 중 예외 → rollback(잠금 반환) → 다음 루프. 사진 단위 결정적 실패 — 미리보기가 S3 에 없음(404)·
 디코드 실패(pipeline 의 failed) — 는 `photo_analysis.error` 에 쓴다(#85, wes V15): 집기가 `error IS NULL` 이라 다시 안 집고,
 wes 는 그 장을 기대 장수에서 뺀다. 독성 목록은 그 위의 이중 안전장치(같은 프로세스에서 error 쓰기 자체가 실패한 경우).
@@ -34,6 +38,17 @@ from score.repository.store import DbStore
 from score.service import pipeline
 
 log = logging.getLogger(__name__)
+
+
+def _peek(future, lane: "_Lane", stage: str):
+    """`Scorer.score` 의 `peek_next` — 다른 레인이 같은 단계의 다음 배치를 다 받았으면 그 refs, 아니면 None. 기다리지 않는다."""
+    def peek():
+        if future is None or not future.done() or future.cancelled() or future.exception() is not None:
+            return None
+        if lane.stage != stage:
+            return None
+        return future.result()
+    return peek
 
 
 class _Lane:
@@ -177,7 +192,7 @@ def loop(settings: Settings, *, once: bool = False, stop_on_idle: bool = True, m
                 # 집기가 곧 대상 선정이라 force=True — 재개 판정(read_analysis)을 건너뛴다. claimed=True — 찜으로 집은 사진이라
                 # 잠긴 행을 건너뛰고 다시 쓰는 write_claimed_scores 로 쓴다(1단계 · 한 번에, 2단계는 원래 write_quality).
                 result = pipeline.run(current.store, "worker", refs, settings, force=True, scorer=scorer, stage=current.stage,
-                                      claimed=True)
+                                      claimed=True, peek_next=_peek(pending, other, current.stage))
             except Exception as exc:  # noqa: BLE001 — 배치를 돌려주고 계속 산다
                 log.exception("[worker] 배치 %d장 실패 — rollback: %s", len(refs), exc)
                 current.rollback()
@@ -211,8 +226,9 @@ def loop(settings: Settings, *, once: bool = False, stop_on_idle: bool = True, m
             summary["processed"] += result.get("processed", 0)
             summary["failed"] += errors
             took = time.monotonic() - t0
-            log.info("[worker] 배치 %d장 %.1fs (장당 %.3fs) 실패 %d 누적 %d장", len(refs), took, took / max(1, len(refs)),
-                     errors, summary["processed"])
+            carried = int(result.get("perStageSeconds", {}).get("carried", 0))
+            log.info("[worker] 배치 %d장 %.1fs (장당 %.3fs) 실패 %d 누적 %d장 미리 준비 %d장", len(refs), took,
+                     took / max(1, len(refs)), errors, summary["processed"], carried)
             # wes 와 합의한 한 줄(pipeline-v2-wes.md §3.7) — CloudWatch Logs Insights 가 key=value 로 표를 만든다.
             log.info("score worker batch=%d photos=%d failed=%d seconds=%.1f stage=%s", settings.worker_batch,
                      result.get("processed", 0), errors, took, current.stage)
@@ -227,5 +243,6 @@ def loop(settings: Settings, *, once: bool = False, stop_on_idle: bool = True, m
                 return summary
     finally:
         prefetch.shutdown(wait=False, cancel_futures=True)
+        scorer.close()
         for lane in lanes:
             lane.close()
