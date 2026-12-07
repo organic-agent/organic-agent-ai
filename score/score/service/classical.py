@@ -13,8 +13,8 @@ ARNIQA 점수는 스칼라 하나라 "왜 높은가"를 못 말한다. 여기서
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
-from scipy.ndimage import laplace
 
 from PIL import Image
 
@@ -33,11 +33,16 @@ def chroma(img: Image.Image) -> float:
     return float((np.abs(small[..., 0] - small[..., 1]).mean() + np.abs(small[..., 1] - small[..., 2]).mean()) / 2)
 
 
+def laplacian(gray: np.ndarray) -> np.ndarray:
+    """4-이웃 라플라시안(float32). scipy.ndimage.laplace(mode="reflect")와 값이 같다(ksize=1 · BORDER_REFLECT) — CPU 는 약 8분의 1."""
+    return cv2.Laplacian(gray, cv2.CV_32F, ksize=1, borderType=cv2.BORDER_REFLECT)
+
+
 def measure(source: str | Image.Image) -> dict[str, float]:
     """경로 또는 이미 디코드한 PIL 이미지(1600px 미리보기) — 여기서 LONG_EDGE 로 줄인다."""
     img = as_image(source, LONG_EDGE)
     gray = np.asarray(img.convert("L"), dtype=np.float32)
-    lap = laplace(gray)
+    lap = laplacian(gray)
     n = gray.size
     return {
         "sharpness": float(lap.var()),

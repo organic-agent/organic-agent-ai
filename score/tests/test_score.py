@@ -421,6 +421,26 @@ def test_classical_measure_same_for_path_and_decoded_image(tmp_path):
     assert classical.measure(str(path)) == classical.measure(images.load_image(str(path)))
 
 
+def test_classical_sharpness_is_the_same_as_the_scipy_laplacian_it_replaced(tmp_path):
+    """선명도는 OpenCV 로 잰다(③ A). 바꾸기 전 scipy.ndimage.laplace(mode="reflect")와 배열 · 분산이 비트까지 같아야
+    갤러리 안 상대 비교와 근거 문장이 바뀌지 않는다. 가장자리(반사)가 다르면 홀수 크기 · 1픽셀 줄무늬에서 드러난다."""
+    from scipy.ndimage import laplace
+
+    from score.service import classical
+
+    rng = np.random.default_rng(7)
+    for h, w in [(1, 1), (2, 3), (7, 5), (683, 1024), (1024, 577)]:
+        gray = rng.integers(0, 256, (h, w)).astype(np.float32)
+        gray[:, :1] = 255.0   # 가장자리 줄무늬 — 반사 방식이 다르면 여기서 값이 갈린다
+        assert np.array_equal(classical.laplacian(gray), laplace(gray)), (h, w)
+
+    path = tmp_path / "s.jpg"
+    Image.fromarray(rng.integers(0, 255, (700, 1100, 3), dtype=np.uint8)).save(path, quality=90)
+    img = Image.open(path).convert("RGB").resize((1024, 652))
+    gray = np.asarray(img.convert("L"), dtype=np.float32)
+    assert classical.measure(img)["sharpness"] == float(laplace(gray).var())
+
+
 # ── categorize 와의 계약 ───────────────────────────────────────────────────────
 def _literal(path: Path, name: str):
     tree = ast.parse(path.read_text(encoding="utf-8"))
