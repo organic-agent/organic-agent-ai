@@ -370,7 +370,13 @@ class Scorer:
         계산 중에는 행을 잠그지 않는다(wes #274 R-2-2 방식 B).
 
         CLIP·피사체는 1단계가 이미 냈다. 한 장이 실패해도 그 장은 빈 점수로 끝 표시만 남긴다 — `error` 에 쓰면 폴더 대상에서
-        빠지고, 끝 표시를 안 하면 다시 집혀 영원히 돈다. 디코드는 `decode_workers` 스레드가 나눠 한다."""
+        빠지고, 끝 표시를 안 하면 다시 집혀 영원히 돈다.
+
+        CPU 준비(1024 디코드 · classical · 얼굴 검출 · ARNIQA 전처리)와 GPU 계산(얼굴 측정기 · ARNIQA)을 겹친다 — 배치 전체의 준비를
+        `decode_workers` 스레드에 한꺼번에 맡기고, `arniqa_batch` 장 묶음이 준비되는 대로 GPU 에 넘긴다(`score` 가 #68 부터 쓰는 방식).
+        전에는 배치 전체 준비가 끝난 뒤에야 GPU 를 돌려 그동안 GPU 가 놀았다(dev GPU 1대 · 5갤러리: 장당 준비 약 30ms 와 GPU 약 20ms 가
+        더해져 50ms). 묶음은 `todo` 순서대로 `arniqa_batch` 장씩이라 실패한 장이 없으면 ARNIQA 묶음 구성은 전과 같다. 얼굴 측정기는
+        배치 전체 대신 묶음마다 부른다. `decode` 는 GPU 가 다음 묶음의 준비를 기다린 벽시계다(겹친 준비 시간은 들어가지 않는다)."""
         k = settings.knobs
         classical, arniqa = self.classical, self.arniqa
         stage["load"] = self.load_seconds
@@ -386,34 +392,7 @@ class Scorer:
             except Exception as exc:  # noqa: BLE001 — 한 장 실패가 묶음을 죽이면 안 된다
                 return exc
 
-        t = time.monotonic()
-        if k.decode_workers > 0:
-            with ThreadPoolExecutor(max_workers=k.decode_workers) as executor:
-                prepared = list(executor.map(safe_prepare, todo))
-        else:
-            prepared = [safe_prepare(ref) for ref in todo]
-        t_stage["decode"] = time.monotonic() - t
-
-        t = time.monotonic()
-        result.faces_filled += self.fill_faces([item[1] for item in prepared if not isinstance(item, Exception)])
-        t_stage["face_lora"] = time.monotonic() - t
-
-        scores: dict[str, dict] = {}
-        alive: list[tuple[PhotoRef, object, dict, object]] = []
-        for ref, item in zip(todo, prepared):
-            if isinstance(item, Exception):
-                log.warning("[score] 화질 점수 디코드 실패 %s (%s) — 빈 점수로 끝 표시", ref.photo_id, item)
-                scores[ref.photo_id] = {}
-                result.quality_failed.append(ref.photo_id)
-                continue
-            img, cl, arniqa_x = item
-            alive.append((ref, img, cl, arniqa_x))
-            scores[ref.photo_id] = dict(cl)
-
-        t = time.monotonic()
-        step = max(1, k.arniqa_batch)
-        for start in range(0, len(alive), step):
-            group = alive[start:start + step]
+        def score_arniqa(group: list[tuple[PhotoRef, object, dict, object]]) -> None:
             try:
                 for (ref, _, _, _), tech in zip(group, arniqa.score_prepared([x for _, _, _, x in group])):
                     scores[ref.photo_id]["technical_score"] = tech["technical_score"]
@@ -425,7 +404,41 @@ class Scorer:
                     except Exception as exc1:  # noqa: BLE001
                         log.warning("[score] ARNIQA 실패 %s (%s) — 화질 지표만 남긴다", ref.photo_id, exc1)
                         result.quality_failed.append(ref.photo_id)
-        t_stage["arniqa"] = time.monotonic() - t
+
+        scores: dict[str, dict] = {}
+        step = max(1, k.arniqa_batch)
+        executor = ThreadPoolExecutor(max_workers=k.decode_workers) if k.decode_workers > 0 else None
+        try:
+            futures = [executor.submit(safe_prepare, ref) for ref in todo] if executor is not None else None
+            for start in range(0, len(todo), step):
+                chunk = todo[start:start + step]
+                t = time.monotonic()
+                prepared = ([futures[start + j].result() for j in range(len(chunk))] if futures is not None
+                            else [safe_prepare(ref) for ref in chunk])
+                t_stage["decode"] += time.monotonic() - t
+
+                t = time.monotonic()
+                result.faces_filled += self.fill_faces([item[1] for item in prepared if not isinstance(item, Exception)])
+                t_stage["face_lora"] += time.monotonic() - t
+
+                alive: list[tuple[PhotoRef, object, dict, object]] = []
+                for ref, item in zip(chunk, prepared):
+                    if isinstance(item, Exception):
+                        log.warning("[score] 화질 점수 디코드 실패 %s (%s) — 빈 점수로 끝 표시", ref.photo_id, item)
+                        scores[ref.photo_id] = {}
+                        result.quality_failed.append(ref.photo_id)
+                        continue
+                    img, cl, arniqa_x = item
+                    alive.append((ref, img, cl, arniqa_x))
+                    scores[ref.photo_id] = dict(cl)
+
+                t = time.monotonic()
+                if alive:
+                    score_arniqa(alive)
+                t_stage["arniqa"] += time.monotonic() - t
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
 
         t = time.monotonic()
         store.write_quality(gallery, scores)

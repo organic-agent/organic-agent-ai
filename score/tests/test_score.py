@@ -856,6 +856,74 @@ def test_quality_stage_merges_arniqa_and_classical_and_marks_done_even_on_failur
     assert "technical_score" not in back[broken.photo_id].sub_scores
 
 
+def _quality_overlap_settings(settings, arniqa_batch=2, decode_workers=2):
+    from dataclasses import replace
+
+    return replace(settings, knobs=replace(settings.knobs, split=True, arniqa_batch=arniqa_batch, decode_workers=decode_workers))
+
+
+def test_quality_stage_hands_each_ready_group_to_gpu_while_the_rest_is_still_preparing(tmp_path, fake_runners, monkeypatch):
+    """2단계: 배치 전체의 CPU 준비가 끝나기 전에 먼저 준비된 묶음이 GPU(ARNIQA)로 간다 — 준비와 GPU 계산이 겹친다.
+    마지막 장의 준비는 GPU 가 첫 묶음을 받을 때까지 기다린다. 겹치지 않으면(전체 준비 뒤 GPU) 기다림이 시간 초과로 끝난다."""
+    import threading
+
+    store, refs, scored, settings = _world(tmp_path)
+    new = refs[len(scored):]
+    settings = _quality_overlap_settings(settings)
+    pipeline.run(store, "g", new, settings, force=True, stage=pipeline.STAGE_FAST)
+    gpu_started = threading.Event()
+    calls, waited = [], []
+    lock = threading.Lock()
+    classical = sys.modules["score.service.classical"]
+    measure = classical.measure
+
+    def slow_last(source):
+        with lock:
+            calls.append(1)
+            last = len(calls) == len(new)
+        if last:
+            waited.append(gpu_started.wait(timeout=2))
+        return measure(source)
+
+    monkeypatch.setattr(classical, "measure", slow_last)
+    score_prepared = fake_runners.arniqa.score_prepared
+    monkeypatch.setattr(fake_runners.arniqa, "score_prepared", lambda xs: gpu_started.set() or score_prepared(xs))
+
+    result = pipeline.run(store, "g", new, settings, force=True, stage=pipeline.STAGE_QUALITY)
+
+    assert waited == [True] and result["processed"] == len(new)
+    assert fake_runners.arniqa.batch_sizes == [2, 2, 2]
+
+
+def test_quality_stage_keeps_each_photo_with_its_own_scores_when_groups_overlap(tmp_path, fake_runners, monkeypatch):
+    """묶음을 나눠 겹쳐도 사진마다 제 점수가 붙는다(화질 지표 · ARNIQA). 디코드에 실패한 장은 그 묶음에서만 빠지고 빈 점수로 끝 표시."""
+    from PIL import Image
+
+    store, refs, scored, settings = _world(tmp_path)
+    new = refs[len(scored):]
+    for i, ref in enumerate(new):
+        Image.new("RGB", (32, 32), (10 + 30 * i, 0, 0)).save(ref.path)
+    settings = _quality_overlap_settings(settings, arniqa_batch=2, decode_workers=3)
+    pipeline.run(store, "g", new, settings, force=True, stage=pipeline.STAGE_FAST)
+    broken = new[3]
+    Path(broken.path).write_bytes(b"not a jpeg")
+    red = lambda source: source.convert("RGB").getpixel((0, 0))[0]  # noqa: E731
+    monkeypatch.setattr(sys.modules["score.service.classical"], "measure", lambda source: {"sharpness": float(red(source))})
+    monkeypatch.setattr(fake_runners.arniqa, "prepare", red)
+    monkeypatch.setattr(fake_runners.arniqa, "score_prepared", lambda xs: [{"technical_score": x / 255} for x in xs])
+
+    result = pipeline.run(store, "g", new, settings, force=True, stage=pipeline.STAGE_QUALITY)
+
+    assert result["qualityFailed"] == [broken.photo_id] and result["processed"] == len(new)
+    back = {r.photo_id: r.sub_scores for r in store.read_analysis("g")}
+    for ref in new:
+        sub = back[ref.photo_id]
+        if ref is broken:
+            assert "technical_score" not in sub and "sharpness" not in sub
+        else:
+            assert sub["technical_score"] == pytest.approx(sub["sharpness"] / 255) and sub["sharpness"] == 10 + 30 * new.index(ref)
+
+
 def test_write_scores_merges_sub_scores_and_stamps_quality_only_when_included():
     from score.repository.store import DbStore
 
