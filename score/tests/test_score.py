@@ -430,24 +430,28 @@ class _Conn:
         pass
 
 
-def test_claim_batch_locks_photo_analysis_rows_without_embedding_and_skips_locked():
+def test_claim_batch_marks_a_lease_and_commits_without_holding_locks():
+    """1단계도 2단계와 같은 찜 방식(wes V54): 찜을 찍고 곧바로 commit — 계산하는 동안 행을 잠그지 않아 categorize 의 폴더 묶음
+    쓰기가 기다리지 않는다. 끝 표시는 pipeline_version 이다(CLIP 벡터를 저장하지 않는다)."""
     from score.repository.store import DbStore
 
     conn = _Conn(rows=[(11, "previews/a.jpg", None, "Canon", "R5"), (12, "previews/b.jpg", None, None, None)])
     store = DbStore(SimpleNamespace(), conn)
 
-    refs = store.claim_batch(32, exclude=[99])
+    refs = store.claim_batch(32, exclude=[99], lease_seconds=120)
 
     sql, params = conn.executed[0]
     assert "FROM photo_analysis a" in sql and "FOR UPDATE OF a SKIP LOCKED" in sql
-    assert "a.embedding IS NOT NULL AND a.clip_embedding IS NULL" in sql
+    assert "a.embedding IS NOT NULL AND a.pipeline_version IS NULL AND a.error IS NULL" in sql
+    assert "a.clip_claimed_at IS NULL OR a.clip_claimed_at < now() - make_interval(secs => %s)" in sql
+    assert "SET clip_claimed_at = now()" in sql and "clip_embedding" not in sql
     assert "p.preview_key IS NOT NULL" in sql and "p.deleted_at IS NULL" in sql and "g.deleted_at IS NULL" in sql
     assert "status" not in sql                                    # v2: status 는 보지 않는다
     assert "ORDER BY a.photo_id" in sql and "OFFSET 0" in sql     # wes #274 D-3: 부분 인덱스에서 출발, 사진은 한 장씩
     assert "gallery_id, p.id" not in sql                          # 사진 표를 갤러리 순으로 처음부터 걷지 않는다
-    assert params == ([99], 32)
+    assert params == (120, [99], 32)
     assert [(r.photo_id, r.preview_key, r.camera) for r in refs] == [("11", "previews/a.jpg", "Canon R5"), ("12", "previews/b.jpg", None)]
-    assert conn.commits == 0                                      # 잠금은 호출자가 commit/rollback 할 때까지
+    assert conn.commits == 1                                      # 잠금은 찜 한 문장 동안만
 
 
 def test_load_db_and_load_by_ids_do_not_depend_on_embedded_status():
@@ -476,7 +480,7 @@ def fake_worker(monkeypatch, tmp_path):
         def __init__(self, settings, connection):
             pass
 
-        def claim_batch(self, n, exclude=None):
+        def claim_batch(self, n, exclude=None, lease_seconds=120):
             state["excludes"].append(list(exclude or []))
             batch = state["queue"].pop(0) if state["queue"] else []
             state["claims"].append(len(batch))
@@ -502,6 +506,7 @@ def fake_worker(monkeypatch, tmp_path):
 
     def run(store, gallery, refs, settings, force=False, scorer=None, **kw):
         state.setdefault("stages", []).append(kw.get("stage"))
+        state.setdefault("claimed", []).append(kw.get("claimed"))
         state["runs"].append([r.photo_id for r in refs])
         if any(r.photo_id == "boom" for r in refs):
             raise RuntimeError("batch boom")
@@ -554,13 +559,13 @@ def test_gpu_worker_rolls_back_failed_batch_and_excludes_poison_photos(fake_work
 
 
 def test_claim_batch_skips_rows_marked_with_error():
-    """wes V15(#85): error 가 찍힌 행은 집지 않는다 — 부분 인덱스 idx_photo_analysis_unscored 와 같은 조건."""
+    """wes V15(#85): error 가 찍힌 행은 집지 않는다 — 부분 인덱스 idx_photo_analysis_score_pending(V54)과 같은 조건."""
     from score.repository.store import DbStore
 
     conn = _Conn(rows=[])
     DbStore(SimpleNamespace(), conn).claim_batch(32)
     sql, _ = conn.executed[0]
-    assert "a.clip_embedding IS NULL AND a.error IS NULL" in sql
+    assert "a.pipeline_version IS NULL AND a.error IS NULL" in sql
 
 
 def test_write_errors_upserts_error_and_leaves_commit_to_caller():
@@ -735,19 +740,19 @@ def test_gpu_worker_runs_real_pipeline_with_label_gallery(fake_runners, tmp_path
         def __init__(self, settings, connection):
             pass
 
-        def claim_batch(self, n, exclude=None):
+        def claim_batch(self, n, exclude=None, lease_seconds=120):
             return queue.pop(0) if queue else []
 
         def read_analysis(self, gallery):
             int(gallery)                                    # 실제 DbStore 와 같은 캐스팅
             return []
 
-        def read_clip_embeddings(self, gallery):
-            int(gallery)
-            return [], np.zeros((0, 0))
-
         def write_scores(self, gallery, rows, clips):
+            raise AssertionError("워커가 집은 사진은 write_claimed_scores 로 쓴다")
+
+        def write_claimed_scores(self, gallery, rows, clips):
             written.extend(r.photo_id for r in rows)
+            return {r.photo_id for r in rows}
 
         def rollback(self):
             pass
@@ -861,6 +866,8 @@ def test_write_scores_merges_sub_scores_and_stamps_quality_only_when_included():
     DbStore(SimpleNamespace(), conn).write_scores("g", rows, (["11", "12"], np.zeros((2, 4))))
 
     sql, params = conn.executed[0]
+    assert "clip_embedding" not in sql and "clip_claimed_at = NULL" in sql   # wes V54: 벡터는 쓰지 않는다
+    assert all(len(p) == 5 for p in params)
     assert "sub_scores = photo_analysis.sub_scores || EXCLUDED.sub_scores" in sql
     assert "CASE WHEN %s THEN now() END" in sql
     assert "quality_scored_at = COALESCE(EXCLUDED.quality_scored_at, photo_analysis.quality_scored_at)" in sql
@@ -876,7 +883,7 @@ def test_claim_quality_batch_marks_a_lease_and_commits_without_holding_locks():
     refs = DbStore(SimpleNamespace(), conn).claim_quality_batch(32, exclude=[5], lease_seconds=120)
 
     sql, params = conn.executed[0]
-    assert "a.clip_embedding IS NOT NULL AND a.quality_scored_at IS NULL AND a.error IS NULL" in sql
+    assert "a.pipeline_version IS NOT NULL AND a.quality_scored_at IS NULL AND a.error IS NULL" in sql
     assert "a.quality_claimed_at IS NULL OR a.quality_claimed_at < now() - make_interval(secs => %s)" in sql
     assert "FOR UPDATE OF a SKIP LOCKED" in sql and "SET quality_claimed_at = now()" in sql and "OFFSET 0" in sql
     assert params == (120, [5], 32)
@@ -913,6 +920,42 @@ def test_write_quality_gives_up_after_retries_and_leaves_lease_to_expire():
     assert len(conn.executed) == WRITE_QUALITY_RETRIES + 1 and len(sleeps) == WRITE_QUALITY_RETRIES
 
 
+def test_write_claimed_scores_writes_only_lockable_rows_and_retries_the_rest():
+    """워커가 집은 1단계 점수도 잠긴 행(categorize 가 폴더 묶음을 쓰는 중)은 기다리지 않고 건너뛴 뒤 다시 쓴다(wes V54)."""
+    from score.repository.store import DbStore
+
+    conn = _Conn(returning=[[(11,)], [(12,)]])                    # 첫 시도엔 11만 잠겼고, 다음 시도에 12
+    rows = [PhotoAnalysis(photo_id="11", subjects="couple", sub_scores={"aesthetic_score": 5.0}, pipeline_version=PIPELINE_VERSION,
+                          quality_scored=False),
+            PhotoAnalysis(photo_id="12", subjects="groom", sub_scores={"technical_score": 0.5}, pipeline_version=PIPELINE_VERSION)]
+    sleeps = []
+    written = DbStore(SimpleNamespace(), conn).write_claimed_scores("worker", rows, (["11", "12"], np.zeros((2, 4))),
+                                                                    sleep=sleeps.append)
+
+    assert written == {"11", "12"}
+    first_sql, first_params = conn.executed[0]
+    assert "FOR UPDATE OF a SKIP LOCKED" in first_sql and "clip_claimed_at = NULL" in first_sql
+    assert "sub_scores = a.sub_scores || v.patch::jsonb" in first_sql and "pipeline_version = v.pipeline_version" in first_sql
+    assert "CASE WHEN v.quality THEN now() ELSE a.quality_scored_at END" in first_sql
+    assert "clip_embedding" not in first_sql
+    assert first_params == ([11, 12], ["couple", "groom"], ['{"aesthetic_score": 5.0}', '{"technical_score": 0.5}'],
+                            [PIPELINE_VERSION, PIPELINE_VERSION], [False, True])
+    assert conn.executed[1][1][0] == [12]                         # 남은 행만 다시
+    assert len(sleeps) == 1 and conn.commits == 2
+
+
+def test_write_claimed_scores_gives_up_after_retries_and_leaves_lease_to_expire():
+    from score.repository.store import DbStore, WRITE_QUALITY_RETRIES
+
+    conn = _Conn(returning=[[] for _ in range(WRITE_QUALITY_RETRIES + 1)])
+    rows = [PhotoAnalysis(photo_id="31", subjects="couple", sub_scores={}, pipeline_version=PIPELINE_VERSION, quality_scored=False)]
+    sleeps = []
+    written = DbStore(SimpleNamespace(), conn).write_claimed_scores("worker", rows, sleep=sleeps.append)
+
+    assert written == set()
+    assert len(conn.executed) == WRITE_QUALITY_RETRIES + 1 and len(sleeps) == WRITE_QUALITY_RETRIES
+
+
 def test_gpu_worker_split_does_stage_one_first_then_quality_when_it_runs_dry(fake_worker):
     w = fake_worker
     w["settings"] = _split_settings(w["settings"])
@@ -923,6 +966,7 @@ def test_gpu_worker_split_does_stage_one_first_then_quality_when_it_runs_dry(fak
 
     assert w["runs"] == [["1", "2"], ["1", "2"]]
     assert w["stages"] == [pipeline.STAGE_FAST, pipeline.STAGE_QUALITY]
+    assert w["claimed"] == [True, True]                            # 찜으로 집은 사진 — write_claimed_scores 로 쓴다
     assert summary["batches"] == 2
 
 

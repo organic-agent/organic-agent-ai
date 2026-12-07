@@ -1,7 +1,7 @@
 """설정 — 환경변수(Settings) + SCORE 손잡이(Knobs) 한 파일.
 
 score = 사진별 점수 Lambda. 갤러리 전수에 CLIP ViT-L/14 · ARNIQA · LAION 미학을 돌려 `photo_analysis`의
-원점수·피사체·`clip_embedding`을 적재한다. 그룹·이름은 `categorize` 모듈의 일이다(#35).
+원점수·피사체를 적재한다(CLIP 벡터는 쓰지 않는다 — wes V54). 그룹·이름은 `categorize` 모듈의 일이다(#35).
 
 embedder 와 같은 방식: `Settings.from_env()` 하나로 읽고 코드 어디서도 `os.environ` 을 직접 만지지 않는다.
 """
@@ -106,6 +106,8 @@ class Settings:
     #: 화질 점수(2단계) 찜의 유효 시간(초, wes V41 `quality_claimed_at`). 워커가 죽으면 이 시간 뒤 다른 워커가 다시 집는다.
     #: 배치 하나(32장, 1~2초)보다 넉넉하고, 죽은 워커의 사진을 너무 오래 묶어 두지 않을 만큼.
     worker_quality_lease_seconds: int = 120
+    #: 1단계(CLIP · 피사체 · 미학) 찜의 유효 시간(초, wes V54 `clip_claimed_at`). 같은 까닭으로 2단계와 같은 값.
+    worker_clip_lease_seconds: int = 120
     #: 배치가 이만큼 연속으로 실패하면 루프를 끝낸다(#81) — 같은 오류로 헛도는 것을 막는다. 종료 코드 1, 인스턴스 정지는 wes 감시 몫.
     worker_max_consecutive_failures: int = 5
     #: 이만큼 배치를 처리하면 루프를 끝낸다(0 = 무한). 검증·벤치마크용.
@@ -144,6 +146,7 @@ class Settings:
             worker_poll_seconds=float(os.environ.get("WORKER_POLL_SECONDS", "3")),
             worker_idle_stop_seconds=int(os.environ.get("WORKER_IDLE_STOP_SECONDS", "30")),
             worker_quality_lease_seconds=int(os.environ.get("WORKER_QUALITY_LEASE_SECONDS", "120")),
+            worker_clip_lease_seconds=int(os.environ.get("WORKER_CLIP_LEASE_SECONDS", "120")),
             worker_max_consecutive_failures=int(os.environ.get("WORKER_MAX_CONSECUTIVE_FAILURES", "5")),
             worker_max_batches=int(os.environ.get("WORKER_MAX_BATCHES", "0")),
             stop_margin_seconds=int(os.environ.get("STOP_MARGIN_SECONDS", "60")),

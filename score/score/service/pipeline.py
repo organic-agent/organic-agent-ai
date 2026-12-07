@@ -2,18 +2,18 @@
 
     ARNIQA(spaq)                → technical_score
     CLIP ViT-L/14 + LAION MLP   → aesthetic_score
-        CLIP 벡터는 저장한다 (photo_analysis.clip_embedding) — categorize 가 재계산 없이 읽는다
+        CLIP 벡터는 DB 에 저장하지 않는다(wes V54 — 읽는 기능이 없다). 로컬 저장소만 실험용으로 파일에 남긴다
         같은 벡터에 텍스트 프롬프트를 대어 subjects(피사체)도 여기서
     고전 지표                    → sharpness · highlight_clip · shadow_clip · mean_luma · is_bw (sub_scores)
     얼굴 값(YuNet + MediaPipe)   → face_n · face_measured · eye_blink · eye_smile · smile (sub_scores, #164)
       face_source = lora 면      → YuNet 검출 뒤 값은 DINOv3 + LoRA 측정기가 잰다. 같은 키 + face_src · faces (GPU 이미지, #170)
-    → store.write_scores  (subjects · sub_scores · clip_embedding · pipeline_version 만)
+    → store.write_scores  (subjects · sub_scores · pipeline_version 만 — GPU 워커가 집은 사진은 write_claimed_scores)
 
 한 장은 한 번만 디코드해서(1024px PIL) 세 러너에 넘기고, CLIP 은 `clip_batch` 장씩, ARNIQA 는 `arniqa_batch` 장씩 한 forward 로
 묶는다(#51 · #68). 배치가 실패하면 그 묶음만 한 장씩으로 물러난다 — 한 장 실패가 묶음·잡을 죽이지 않는다.
 GPU(#68)에서는 디코드·classical 을 `decode_workers` 스레드가 두 묶음 앞서 준비한다 — 그러지 않으면 GPU 가 4 vCPU 의 JPEG
 디코드를 기다리며 논다. Lambda(CPU) 는 0 이라 예전처럼 한 스레드에서 순서대로.
-사진마다 독립이라 재개가 쉽다: 같은 PIPELINE_VERSION 이고 CLIP 벡터가 저장된 사진은 건너뛴다.
+사진마다 독립이라 재개가 쉽다: 같은 PIPELINE_VERSION 이 저장된 사진은 건너뛴다.
 `write_batch` 장마다 commit 하고, `remaining_seconds` 가 있으면(Lambda) 배치 경계에서 데드라인을 보고 멈춘다 —
 결과의 `stopped`·`remaining` 으로 드러나고, 재호출은 handler 의 몫이다(embedder #24 와 같은 규칙).
 임베더(DINOv3) 벡터 유무는 보지 않는다 — 그건 categorize 의 입력 조건이다.
@@ -200,9 +200,10 @@ class Scorer:
 
     def score(self, store: Store, gallery: str, todo: list[PhotoRef], settings: Settings, result: ScoreResult,
               stage: dict[str, float], remaining_seconds: Callable[[], float] | None = None,
-              mode: str = STAGE_FULL) -> None:
+              mode: str = STAGE_FULL, claimed: bool = False) -> None:
         """`todo` 를 계산해 store 에 쓴다. result·stage 를 채운다(호출자가 만든 것).
-        `mode` 가 fast 면 1단계만 — 축소 디코드로 CLIP·피사체·미학만 내고 ARNIQA·화질 지표는 건너뛴다."""
+        `mode` 가 fast 면 1단계만 — 축소 디코드로 CLIP·피사체·미학만 내고 ARNIQA·화질 지표는 건너뛴다.
+        `claimed` 면 GPU 워커가 찜으로 집은 사진이다 — 잠긴 행을 건너뛰고 다시 쓰는 `write_claimed_scores` 로 쓴다."""
         k = settings.knobs
         fast = mode == STAGE_FAST
         classical, laion, arniqa, tagger = self.classical, self.laion, self.arniqa, self.tagger
@@ -216,7 +217,10 @@ class Scorer:
         def flush(rows: list[PhotoAnalysis], clips: dict[str, np.ndarray]) -> None:
             ids = [r.photo_id for r in rows]
             C = np.stack([clips[i] for i in ids]) if ids else np.zeros((0, 768))
-            store.write_scores(gallery, rows, (ids, C))
+            if claimed:
+                store.write_claimed_scores(gallery, rows, (ids, C))
+            else:
+                store.write_scores(gallery, rows, (ids, C))
 
         def prepare(ref: PhotoRef) -> tuple[object, dict, float, object, object]:
             """CPU 만 쓰는 준비 — 디코드 1회 + classical + 러너별 전처리(CLIP 224 · ARNIQA uint8). 스레드에서 돈다 —
@@ -434,10 +438,11 @@ class Scorer:
 
 def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, force: bool = False,
         remaining_seconds: Callable[[], float] | None = None, since: datetime | None = None,
-        scorer: Scorer | None = None, stage: str = STAGE_FULL) -> dict:
+        scorer: Scorer | None = None, stage: str = STAGE_FULL, claimed: bool = False) -> dict:
     """`since` 가 있으면 그 시각 이후에 쓴 점수만 "있음"으로 친다 — force 실행의 시작 시각을 재호출·샤드에 넘겨,
     force 를 잃어도 이번 실행 전 점수는 다시 계산한다(#54). force 는 since 없는 로컬 전체 재계산.
-    `scorer` 를 주면 러너를 다시 올리지 않는다(#75, GPU 워커) — 없으면 여기서 하나 만든다(대상이 있을 때만)."""
+    `scorer` 를 주면 러너를 다시 올리지 않는다(#75, GPU 워커) — 없으면 여기서 하나 만든다(대상이 있을 때만).
+    `claimed` 는 GPU 워커가 찜으로 집은 사진이라는 표시다 — 1단계 · 한 번에 결과를 `write_claimed_scores` 로 쓴다."""
     started = time.monotonic()
     result = ScoreResult(gallery=gallery, targets=len(refs))
     stage_times: dict[str, float] = {}
@@ -452,11 +457,10 @@ def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, fo
 
     if force:
         # 재개 판정을 건너뛴다 — store 를 읽지 않는다(#81: 워커는 gallery 자리에 라벨을 넘기므로 갤러리 조회가 있어선 안 된다)
-        previous, prev_clip = {}, set()
+        previous = {}
     else:
         previous = {r.photo_id: r for r in store.read_analysis(gallery) if fresh(r)}
-        prev_clip = set(store.read_clip_embeddings(gallery)[0])
-    todo = [r for r in refs if r.photo_id not in previous or r.photo_id not in prev_clip]
+    todo = [r for r in refs if r.photo_id not in previous]
     result.skipped = len(refs) - len(todo)
     log.info("[score] 갤러리 %s: 대상 %d장, 이미 점수 있음 %d장", gallery, len(refs), result.skipped)
     if not todo:
@@ -469,7 +473,8 @@ def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, fo
         scorer.score_quality(store, gallery, todo, settings, result, stage_times)
     else:
         result.stage = stage
-        scorer.score(store, gallery, todo, settings, result, stage_times, remaining_seconds=remaining_seconds, mode=stage)
+        scorer.score(store, gallery, todo, settings, result, stage_times, remaining_seconds=remaining_seconds, mode=stage,
+                     claimed=claimed)
     result.per_stage_seconds = stage_times
     result.elapsed_seconds = time.monotonic() - started
     return result.to_dict()
