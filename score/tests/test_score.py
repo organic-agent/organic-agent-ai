@@ -1038,6 +1038,19 @@ def test_gpu_worker_split_does_stage_one_first_then_quality_when_it_runs_dry(fak
     assert summary["batches"] == 2
 
 
+def test_gpu_worker_in_one_pass_mode_still_drains_photos_left_with_only_stage_one(fake_worker):
+    """한 번에 계산(split 끔): 1단계 대기는 한 번에(full) 계산하고, 그게 비면 두 단계로 돌던 때 1단계만 끝난 사진의 화질 점수를 낸다."""
+    w = fake_worker
+    w["queue"] = [_refs(1, 2)]
+    w["quality_queue"] = [_refs(3)]
+
+    summary = w["module"].loop(w["settings"], stop_on_idle=False, max_batches=2)
+
+    assert w["runs"] == [["1", "2"], ["3"]]
+    assert w["stages"] == [pipeline.STAGE_FULL, pipeline.STAGE_QUALITY]
+    assert w["claimed"] == [True, True] and summary["batches"] == 2
+
+
 def test_gpu_worker_marks_missing_previews_in_quality_stage_without_error(fake_worker, monkeypatch):
     """2단계에서 미리보기가 없으면 error 를 쓰지 않는다 — 쓰면 폴더 대상에서 빠진다. 빈 점수로 끝 표시."""
     w = fake_worker

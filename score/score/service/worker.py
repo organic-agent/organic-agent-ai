@@ -57,8 +57,9 @@ class _Lane:
         split = settings.knobs.split
         self.stage = pipeline.STAGE_FAST if split else pipeline.STAGE_FULL
         refs = self.store.claim_batch(settings.worker_batch, exclude=poison, lease_seconds=settings.worker_clip_lease_seconds)
-        if not refs and split:
-            # 1단계 대기가 비었다 — 화질 점수(2단계)를 집는다. 빈 SELECT 가 연 트랜잭션 안에서 이어서 잠근다.
+        if not refs:
+            # 1단계 대기가 비었다 — 화질 점수(2단계)를 집는다. 한 번에 계산할 때(split 끔)도 집는다: 두 단계로 돌던 때 1단계만
+            # 끝난 사진(설정을 바꾸는 배포 사이에 남은 것)은 이 길이 아니면 아무도 화질 점수를 내지 않아 순위가 영원히 안 찬다.
             self.stage = pipeline.STAGE_QUALITY
             # 찜만 찍고 곧바로 commit 한다(잠금 없이 계산 — wes #274 R-2-2 방식 B). 결과는 잠글 수 있는 행에만 한 문장으로 쓴다.
             refs = self.store.claim_quality_batch(settings.worker_batch, exclude=poison,
