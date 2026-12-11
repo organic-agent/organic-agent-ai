@@ -20,21 +20,22 @@ def _db_store(tmp_path, conn, bucket=None):
 
 
 def test_db_store_read_gallery_is_one_query(tmp_path):
-    """분석 행 + DINOv3 + CLIP 을 한 SELECT 로. pipeline_version 없는 행은 벡터만 남고 행 목록에서 빠진다."""
-    e, c = np.ones(4, dtype=np.float32), np.zeros(4, dtype=np.float32)
+    """분석 행 + DINOv3 를 한 SELECT 로. pipeline_version 없는 행은 벡터만 남고 행 목록에서 빠진다.
+    CLIP 벡터는 읽지 않는다 — 폴더는 DINOv3 만 쓰고, score 는 wes V54 부터 저장하지 않는다."""
+    e = np.ones(4, dtype=np.float32)
     conn = RowConn(rows=[
-        (11, "couple", 50.0, 50.0, {"technical_score": 0.5}, -1, 0, -1, PIPELINE_VERSION, e, "dinov3", c, True),
-        (12, "unknown", 50.0, 50.0, None, -1, 0, -1, None, e, "dinov3", None, False),          # 임베딩만, 점수 아직
+        (11, "couple", 50.0, 50.0, {"technical_score": 0.5}, -1, 0, -1, PIPELINE_VERSION, e, "dinov3", True),
+        (12, "unknown", 50.0, 50.0, None, -1, 0, -1, None, e, "dinov3", False),          # 임베딩만, 점수 아직
     ])
     data = _db_store(tmp_path, conn).read_gallery("7")
 
     assert len(conn.executed) == 1
     sql, params = conn.executed[0]
     assert params == (7,)
-    assert "a.embedding" in sql and "a.clip_embedding" in sql and "JOIN photos" in sql
+    assert "a.embedding" in sql and "clip_embedding" not in sql and "JOIN photos" in sql
     assert [r.photo_id for r in data.rows] == ["11"]
     assert data.rows[0].sub_scores == {"technical_score": 0.5}
-    assert set(data.embeddings) == {"11", "12"} and set(data.clip_embeddings) == {"11"}
+    assert set(data.embeddings) == {"11", "12"} and data.clip_embeddings == {}
 
 
 def test_db_store_read_gallery_reads_vectors_in_binary(tmp_path):
@@ -48,8 +49,8 @@ def test_db_store_read_gallery_reads_vectors_in_binary(tmp_path):
 def test_db_store_read_gallery_rejects_mixed_embedding_models(tmp_path):
     e = np.ones(4, dtype=np.float32)
     conn = RowConn(rows=[
-        (11, "couple", 50.0, 50.0, {}, -1, 0, -1, PIPELINE_VERSION, e, "dinov3", e, True),
-        (12, "couple", 50.0, 50.0, {}, -1, 0, -1, PIPELINE_VERSION, e, "dinov2", e, True),
+        (11, "couple", 50.0, 50.0, {}, -1, 0, -1, PIPELINE_VERSION, e, "dinov3", True),
+        (12, "couple", 50.0, 50.0, {}, -1, 0, -1, PIPELINE_VERSION, e, "dinov2", True),
     ])
     with pytest.raises(RuntimeError, match="embedding_model"):
         _db_store(tmp_path, conn).read_gallery("7")
@@ -134,7 +135,7 @@ def test_read_gallery_marks_quality_scored_from_column_or_old_technical_score(tm
     """화질 점수 끝 = quality_scored_at 이 있거나 옛 score 가 한 번에 쓴 technical_score 가 있다(배포 순서가 섞여도 옛 점수를 읽는다)."""
     e = np.ones(4, dtype=np.float32)
     conn = RowConn(rows=[
-        (11, "couple", None, None, {}, None, None, None, PIPELINE_VERSION, e, "dinov3", e, False),
+        (11, "couple", None, None, {}, None, None, None, PIPELINE_VERSION, e, "dinov3", False),
     ])
     data = _db_store(tmp_path, conn).read_gallery("7")
 

@@ -119,20 +119,24 @@ class FakeLlm:
 
 
 class CountingStore:
-    """LocalStore 를 감싸 read_gallery · preview_paths 호출을 센다."""
+    """LocalStore 를 감싸 read_gallery · preview_paths(받는 대로 받기 포함) 호출을 센다."""
 
     def __init__(self, inner):
         self.inner = inner
         self.reads = 0
         self.preview_calls: list[list[str]] = []
 
-    def read_gallery(self, gallery):
+    def read_gallery(self, gallery, require_score=True):
         self.reads += 1
-        return self.inner.read_gallery(gallery)
+        return self.inner.read_gallery(gallery, require_score=require_score)
 
     def preview_paths(self, gallery, photo_ids):
         self.preview_calls.append(list(photo_ids))
         return self.inner.preview_paths(gallery, photo_ids)
+
+    def iter_preview_paths(self, gallery, photo_ids):
+        self.preview_calls.append(list(photo_ids))
+        return self.inner.iter_preview_paths(gallery, photo_ids)
 
     def __getattr__(self, name):
         return getattr(self.inner, name)

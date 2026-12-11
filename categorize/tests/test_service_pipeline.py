@@ -134,3 +134,22 @@ def test_rank_mode_waits_while_quality_scores_are_pending(tmp_path):
 
     assert result == {"gallery": "g", "mode": "rank", "ranked": 0, "pending": len(w.rows)}
     assert all(r.technical_pct is None for r in w.store.read_analysis("g"))
+
+
+def test_require_score_false_groups_photos_that_have_no_score_yet(tmp_path):
+    """폴더가 GPU 점수를 기다리지 않는 구성(wes PIPE): 점수 · CLIP 이 아직 없는 사진도 벡터만 있으면 구간 · 그룹에 들어간다."""
+    import dataclasses
+    w = world(tmp_path, order=(0, 1))
+    ids = [r.photo_id for r in w.rows]
+    unscored = set(ids[::2])
+    # 운영 DB 와 같게: 점수가 없는 사진은 화질 점수 표시(quality_scored_at)도 없다
+    rows = [dataclasses.replace(r, pipeline_version=None, quality_scored=False) if r.photo_id in unscored else r for r in w.rows]
+    keep = [i for i, pid in enumerate(ids) if pid not in unscored]
+    w.store.write_analysis("g", rows, (ids, w.E), ([ids[i] for i in keep], w.C[keep]))
+
+    strict, _ = pipeline.group(w.store, "g", w.refs, w.settings)
+    loose, result = pipeline.group(w.store, "g", w.refs, w.settings, require_score=False)
+
+    assert len(strict.rows) == len(keep)
+    assert len(loose.rows) == len(ids)
+    assert result.ranked is False                 # 순위는 화질 점수 뒤 rank 모드가 채운다

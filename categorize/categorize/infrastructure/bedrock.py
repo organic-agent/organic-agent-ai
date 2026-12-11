@@ -19,6 +19,7 @@ import base64
 import io
 import json
 import logging
+import time
 from typing import Protocol
 
 log = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class BedrockClient:
         self.model_id = model_id
 
     def complete_json(self, system: str, user: str | list[Part], schema: dict, max_tokens: int) -> dict:
+        started = time.monotonic()
         response = self._client.messages.create(
             model=self.model_id,
             max_tokens=max_tokens,
@@ -85,8 +87,8 @@ class BedrockClient:
         if response.stop_reason == "max_tokens":
             raise RuntimeError(f"LLM 출력이 max_tokens={max_tokens} 에서 잘림")
         text = next(b.text for b in response.content if b.type == "text")
-        log.info("bedrock %s · in %s / out %s tokens", self.model_id,
-                 response.usage.input_tokens, response.usage.output_tokens)
+        log.info("bedrock %s · in %s / out %s tokens · %.2fs", self.model_id,
+                 response.usage.input_tokens, response.usage.output_tokens, time.monotonic() - started)
         return json.loads(text)
 
 

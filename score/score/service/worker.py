@@ -1,8 +1,8 @@
 """GPU 워커 루프(#75) — 파이프라인 v2 의 score 실행 모양. `python -m score worker --gpu`.
 
     부팅 → 러너 1회 로드(Scorer) → 루프:
-        claim_batch(32)  ← photo_analysis 를 FOR UPDATE SKIP LOCKED 로 잠근 채
-        미리보기 다운로드(16 스레드) → CLIP·ARNIQA·classical → write_scores(commit = 잠금 해제)
+        claim_batch(32)  ← photo_analysis 에 찜(clip_claimed_at, wes V54)을 찍고 곧바로 commit — 계산 중에는 잠그지 않는다
+        미리보기 다운로드(16 스레드) → CLIP·ARNIQA·classical → write_claimed_scores(잠글 수 있는 행에만 쓰고 찜을 지운다)
         집을 게 없으면 poll 초 대기. 연속 유휴가 idle_stop 초를 넘기면 **끝난다** — `stop_on_idle` 이면 그 전에
         자기 인스턴스를 StopInstances 한다(#103: 종료와 정지는 별개다). `WORKER_IDLE_STOP_SECONDS=0` 이면 끝나지 않는다.
 
@@ -12,6 +12,10 @@
 
 갤러리를 배정받지 않는다 — 임베딩이 끝난 사진이면 누구 것이든 집는다. 그래서 인스턴스 2대가 한 갤러리를 나눠 먹어도,
 한 대가 두 갤러리를 섞어 먹어도 된다. 켜는 것·폴백 결정은 wes 의 몫이고, 워커는 켜지면 일하고 없으면 끈다.
+
+다음 배치 미리 준비(③): 다른 레인이 다음 배치를 다 내려받았으면(Future 가 끝났으면) 지금 배치를 계산하는 Scorer 가 그
+배치의 첫 묶음 준비(디코드 · 화질 지표 · 얼굴 찾기 · 전처리)를 지금 배치의 끝 무렵에 미리 건다(`_peek`). 전에는 배치마다 준비를
+처음부터 시작해 첫 묶음이 준비될 때까지 GPU 가 놀았다. 두 배치의 단계가 다르면 미리 하지 않는다.
 
 실패 처리: 배치 처리 중 예외 → rollback(잠금 반환) → 다음 루프. 사진 단위 결정적 실패 — 미리보기가 S3 에 없음(404)·
 디코드 실패(pipeline 의 failed) — 는 `photo_analysis.error` 에 쓴다(#85, wes V15): 집기가 `error IS NULL` 이라 다시 안 집고,
@@ -36,28 +40,41 @@ from score.service import pipeline
 log = logging.getLogger(__name__)
 
 
+def _peek(future, lane: "_Lane", stage: str):
+    """`Scorer.score` 의 `peek_next` — 다른 레인이 같은 단계의 다음 배치를 다 받았으면 그 refs, 아니면 None. 기다리지 않는다."""
+    def peek():
+        if future is None or not future.done() or future.cancelled() or future.exception() is not None:
+            return None
+        if lane.stage != stage:
+            return None
+        return future.result()
+    return peek
+
+
 class _Lane:
-    """커넥션 하나 + 그 커넥션이 잠근 배치(#79). 두 레인이 교대한다 — 한 레인이 점수를 내는 동안 다른 레인이 다음 배치를
-    잠그고 미리보기를 내려받는다. 잠금이 트랜잭션에 묶여 있어 같은 커넥션으로는 다음 배치를 미리 잠글 수 없기 때문이다."""
+    """커넥션 하나 + 그 커넥션이 집은 배치(#79). 두 레인이 교대한다 — 한 레인이 점수를 내는 동안 다른 레인이 다음 배치를
+    집고 미리보기를 내려받는다. 처음에는 집기가 트랜잭션에 묶인 잠금이라 커넥션을 나눠야 했다. 지금은 두 단계 모두 찜을 찍고
+    곧바로 commit 하지만(wes V41 · V54), 내려받기를 계산과 겹치는 구조는 그대로 쓴다."""
 
     def __init__(self, settings: Settings, index: int) -> None:
         self.connection = connection.connect(settings)
         self.store = DbStore(settings, self.connection)
         self.work_dir = settings.work_dir / f"worker-{index}"
         self.refs: list = []
-        #: 이번 집기에서 미리보기가 S3 에 없던 사진(#85). 잠근 트랜잭션 안에서 error 를 쓰고 배치와 함께 commit 한다.
+        #: 이번 집기에서 미리보기가 S3 에 없던 사진(#85). 1단계는 error 를 쓰고 곧바로 commit 한다(행을 잡은 채 계산하지 않게).
         self.missing: list[str] = []
         #: 이번에 집은 배치의 점수 단계(pipeline.STAGE_*).
         self.stage = pipeline.STAGE_FULL
 
     def claim_and_download(self, settings: Settings, storage, poison: list[int]) -> list:
-        """잠그고 내려받는다. 예외는 호출자가 rollback 한다."""
+        """집고 내려받는다. 예외는 호출자가 rollback 한다 — 이미 찍은 찜은 만료(`worker_clip_lease_seconds`) 뒤 다시 집힌다."""
         self.missing = []
         split = settings.knobs.split
         self.stage = pipeline.STAGE_FAST if split else pipeline.STAGE_FULL
-        refs = self.store.claim_batch(settings.worker_batch, exclude=poison)
-        if not refs and split:
-            # 1단계 대기가 비었다 — 화질 점수(2단계)를 집는다. 빈 SELECT 가 연 트랜잭션 안에서 이어서 잠근다.
+        refs = self.store.claim_batch(settings.worker_batch, exclude=poison, lease_seconds=settings.worker_clip_lease_seconds)
+        if not refs:
+            # 1단계 대기가 비었다 — 화질 점수(2단계)를 집는다. 한 번에 계산할 때(split 끔)도 집는다: 두 단계로 돌던 때 1단계만
+            # 끝난 사진(설정을 바꾸는 배포 사이에 남은 것)은 이 길이 아니면 아무도 화질 점수를 내지 않아 순위가 영원히 안 찬다.
             self.stage = pipeline.STAGE_QUALITY
             # 찜만 찍고 곧바로 commit 한다(잠금 없이 계산 — wes #274 R-2-2 방식 B). 결과는 잠글 수 있는 행에만 한 문장으로 쓴다.
             refs = self.store.claim_quality_batch(settings.worker_batch, exclude=poison,
@@ -71,6 +88,7 @@ class _Lane:
                     self.missing = []
                 else:
                     self.store.write_errors(self.missing, PREVIEW_MISSING)
+                    self.store.commit()
         self.refs = refs
         return refs
 
@@ -171,8 +189,10 @@ def loop(settings: Settings, *, once: bool = False, stop_on_idle: bool = True, m
             pending = prefetch.submit(other.claim_and_download, settings, storage, poison)
             t0 = time.monotonic()
             try:
-                # 집기가 곧 대상 선정이라 force=True — 재개 판정(read_analysis)을 건너뛴다. write_scores 가 commit = 잠금 해제.
-                result = pipeline.run(current.store, "worker", refs, settings, force=True, scorer=scorer, stage=current.stage)
+                # 집기가 곧 대상 선정이라 force=True — 재개 판정(read_analysis)을 건너뛴다. claimed=True — 찜으로 집은 사진이라
+                # 잠긴 행을 건너뛰고 다시 쓰는 write_claimed_scores 로 쓴다(1단계 · 한 번에, 2단계는 원래 write_quality).
+                result = pipeline.run(current.store, "worker", refs, settings, force=True, scorer=scorer, stage=current.stage,
+                                      claimed=True, peek_next=_peek(pending, other, current.stage))
             except Exception as exc:  # noqa: BLE001 — 배치를 돌려주고 계속 산다
                 log.exception("[worker] 배치 %d장 실패 — rollback: %s", len(refs), exc)
                 current.rollback()
@@ -189,8 +209,8 @@ def loop(settings: Settings, *, once: bool = False, stop_on_idle: bool = True, m
             consecutive_failures = 0
             failed = [int(pid) for pid in result.get("failed", []) if str(pid).isdigit()]
             poison.extend(failed)
-            # 결정적 실패를 남긴다(#85). write_scores 가 이미 commit 했으니(잠금 해제) 여기서 다시 commit — 실패한 장은 잠금이
-            # 풀린 짧은 틈에 다른 워커가 집을 수 있지만, 그쪽도 같은 실패 → 같은 error 를 쓴다. 이 쓰기가 실패하면 독성 목록이 막는다.
+            # 결정적 실패를 남긴다(#85). 점수 쓰기가 이미 commit 했으니 여기서 다시 commit — 실패한 장은 찜이 남아 있어 그 사이
+            # 다른 워커가 집지 않는다. 찜이 만료되기 전에 error 가 찍힌다. 이 쓰기가 실패하면 독성 목록이 막는다.
             errors = len(current.missing) + len(failed)
             if failed:
                 try:
@@ -206,8 +226,9 @@ def loop(settings: Settings, *, once: bool = False, stop_on_idle: bool = True, m
             summary["processed"] += result.get("processed", 0)
             summary["failed"] += errors
             took = time.monotonic() - t0
-            log.info("[worker] 배치 %d장 %.1fs (장당 %.3fs) 실패 %d 누적 %d장", len(refs), took, took / max(1, len(refs)),
-                     errors, summary["processed"])
+            carried = int(result.get("perStageSeconds", {}).get("carried", 0))
+            log.info("[worker] 배치 %d장 %.1fs (장당 %.3fs) 실패 %d 누적 %d장 미리 준비 %d장", len(refs), took,
+                     took / max(1, len(refs)), errors, summary["processed"], carried)
             # wes 와 합의한 한 줄(pipeline-v2-wes.md §3.7) — CloudWatch Logs Insights 가 key=value 로 표를 만든다.
             log.info("score worker batch=%d photos=%d failed=%d seconds=%.1f stage=%s", settings.worker_batch,
                      result.get("processed", 0), errors, took, current.stage)
@@ -222,5 +243,6 @@ def loop(settings: Settings, *, once: bool = False, stop_on_idle: bool = True, m
                 return summary
     finally:
         prefetch.shutdown(wait=False, cancel_futures=True)
+        scorer.close()
         for lane in lanes:
             lane.close()

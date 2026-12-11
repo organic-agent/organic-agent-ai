@@ -6,6 +6,7 @@ DB 없이 데이터셋으로 돌릴 때(`--local`)와 테스트가 쓴다. 로�
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import asdict, fields
 from pathlib import Path
 
@@ -45,6 +46,9 @@ class LocalStore:
         found = {pid: self.dataset_root / pid for pid in photo_ids}
         return {pid: str(p) for pid, p in found.items() if p.is_file()}
 
+    def iter_preview_paths(self, gallery: str, photo_ids: list[str]) -> Iterator[tuple[str, str]]:
+        yield from self.preview_paths(gallery, photo_ids).items()
+
     def _dir(self, gallery: str) -> Path:
         d = self.root / "v3" / gallery.replace("/", "__")
         d.mkdir(parents=True, exist_ok=True)
@@ -70,8 +74,8 @@ class LocalStore:
     def read_clip_embeddings(self, gallery: str) -> tuple[list[str], np.ndarray]:
         return self._read_npy(gallery, "clip_embeddings")
 
-    def read_gallery(self, gallery: str) -> GalleryRead:
-        rows = [r for r in self.read_analysis(gallery) if r.pipeline_version]
+    def read_gallery(self, gallery: str, require_score: bool = True) -> GalleryRead:
+        rows = [r for r in self.read_analysis(gallery) if r.pipeline_version or not require_score]
         emb_ids, E = self.read_embeddings(gallery)
         clip_ids, C = self.read_clip_embeddings(gallery)
         return GalleryRead(rows=rows,

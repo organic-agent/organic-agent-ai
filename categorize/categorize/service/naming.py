@@ -13,8 +13,11 @@ Bedrock 호출 = 1층 1회 + 2층 (그룹이 둘 이상인 1층 수)회. 이미�
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -30,6 +33,14 @@ log = logging.getLogger(__name__)
 
 #: 그룹이 하나뿐인 1층의 2층 이름.
 DETAIL_ALL = "전체"
+
+#: 1층 타일을 동시에 만드는 수. 받기가 다 끝난 뒤 타일 60개를 하나씩 만들면 받기 1.8초 + 타일 3.0초가 차례로 들었다(dev 갤러리 7,189장).
+#: 이제 구간의 사진이 다 오면 그 타일부터 만든다. Pillow 의 풀기 · 줄이기 · JPEG 저장은 GIL 을 놓아 스레드로 겹친다.
+#: CPU 가 모자라면 받기와 타일이 서로를 늦춘다 — Lambda 3,008MB(vCPU 약 1.7개)에서 3.4 ~ 4.2초, 6,144MB(약 3.5개)에서 2.5 ~ 2.8초(2026-12-06, 각 2회).
+TILE_WORKERS = 4
+
+# 번호 쓰기(FreeType)만 차례로 — 글꼴 객체 · 라이브러리를 스레드 사이에 겹쳐 쓰지 않는다. 타일 시간에서 몫은 작다.
+_TEXT_LOCK = threading.Lock()
 
 # 컨셉 정의는 배경 기준(P1, 2026-12-01). 사용자 정답이 "배경 세트 하나 = 컨셉 하나"라, 배경 + 의상 조합(이전)보다 덜 합친다 —
 # 60초 · 상한 40에서 옮길 사진 4.1% → 1.6%(3회). 효과는 조건마다 달랐다(상한 60 에서는 차이 없음, 120초에서는 나빠짐).
@@ -110,12 +121,13 @@ def _tile(paths: list[str], label: int, edge: int) -> bytes:
         im.thumbnail((half, half))
         out.paste(im, ((j % 2) * half + (half - im.width) // 2, (j // 2) * half + (half - im.height) // 2))
     draw = ImageDraw.Draw(out)
-    try:
-        font = ImageFont.load_default(size=max(16, edge // 20))
-    except TypeError:                      # Pillow < 10.1
-        font = ImageFont.load_default()
-    draw.rectangle((0, 0, edge // 8, edge // 14), fill=(0, 0, 0))
-    draw.text((6, 2), str(label), fill=(255, 255, 0), font=font)
+    with _TEXT_LOCK:
+        try:
+            font = ImageFont.load_default(size=max(16, edge // 20))
+        except TypeError:                      # Pillow < 10.1
+            font = ImageFont.load_default()
+        draw.rectangle((0, 0, edge // 8, edge // 14), fill=(0, 0, 0))
+        draw.text((6, 2), str(label), fill=(255, 255, 0), font=font)
     buf = io.BytesIO()
     out.save(buf, format="JPEG", quality=80)
     return buf.getvalue()
@@ -131,6 +143,38 @@ def _unique(names: list[str]) -> list[str]:
     return out
 
 
+def _build_tiles(store: Store, gallery: str, rows, picks: dict[int, list[int]], edge: int) -> tuple[dict[int, bytes], int, float]:
+    """구간마다 타일. 사진은 받는 대로 받고, 한 구간의 사진이 다 오면 그 타일을 바로 만든다(받기와 타일을 겹친다).
+
+    결과는 예전(다 받은 뒤 구간 순서대로)과 같다 — 구간마다 같은 사진 목록(picks 순서 · 중복 그대로, 못 받은 사진은 빠짐)으로
+    같은 `_tile` 을 부른다. 사진을 하나도 못 받은 구간은 결과에 없다. (구간 → 타일, 받은 사진 수, 받기가 끝난 시각)."""
+    want = {u: [rows[i].photo_id for i in p] for u, p in picks.items()}
+    units_of: dict[str, list[int]] = {}
+    for u, ids in want.items():
+        for pid in dict.fromkeys(ids):
+            units_of.setdefault(pid, []).append(u)
+    left = {u: set(ids) for u, ids in want.items()}
+    paths: dict[str, str] = {}
+    futures: dict = {}
+    with ThreadPoolExecutor(max_workers=TILE_WORKERS) as pool:
+        def submit(u: int) -> None:
+            files = [paths[pid] for pid in want[u] if pid in paths]
+            if files and u not in futures:
+                futures[u] = pool.submit(_tile, files, u, edge)
+
+        for pid, path in store.iter_preview_paths(gallery, sorted(units_of)):
+            paths[pid] = path
+            for u in units_of.get(pid, ()):
+                left[u].discard(pid)
+                if not left[u]:
+                    submit(u)
+        got = time.monotonic()
+        for u in want:                      # 사진 일부를 못 받은 구간 — 받은 것만으로(예전과 같다)
+            submit(u)
+        tiles = {u: f.result() for u, f in futures.items()}
+    return tiles, len(paths), got
+
+
 def name_concepts(store: Store, gallery: str, grouped: Grouped, settings: Settings, llm: LlmClient,
                   concept_count: int | None = None) -> tuple[list[int], list[Concept], dict]:
     """구간 → 컨셉. (구간별 컨셉 번호, 컨셉 목록, 결과 요약). 호출 1회."""
@@ -139,8 +183,8 @@ def name_concepts(store: Store, gallery: str, grouped: Grouped, settings: Settin
     units = seg.units
     picks = {u: [members[int(round(q * (len(members) - 1)))] for q in (0.1, 0.37, 0.63, 0.9)]
              for u, members in enumerate(units)}
-    paths = store.preview_paths(gallery, sorted({rows[i].photo_id for p in picks.values() for i in p}))
-
+    t0 = time.monotonic()
+    tiles, n_paths, t_got = _build_tiles(store, gallery, rows, picks, k.concept_tile_edge)
     force_k = concept_count if (concept_count and seg.mode == TIME) else None
     if force_k:
         head = f"구간 {len(units)}개 (촬영 시각순). 이 촬영의 컨셉은 **정확히 {force_k}개**다."
@@ -152,17 +196,21 @@ def name_concepts(store: Store, gallery: str, grouped: Grouped, settings: Settin
     parts: list = [("text", head)]
     sent: list[int] = []
     for u, members in enumerate(units):
-        files = [paths[rows[i].photo_id] for i in picks[u] if rows[i].photo_id in paths]
-        if not files:
+        if u not in tiles:
             log.warning("[naming] 구간 %d: 대표 사진 미리보기 없음 — 이웃 컨셉으로", u)
             continue
         parts.append(("text", f"[구간 {u}] {len(members)}장"))
-        parts.append(("image", _tile(files, u, k.concept_tile_edge)))
+        parts.append(("image", tiles[u]))
         sent.append(u)
     if not sent:
         raise RuntimeError(f"갤러리 {gallery}: 구간 대표 사진을 하나도 받지 못했다")
 
+    t2 = time.monotonic()
+    images = [p for kd, p in parts if kd == "image"]
     out = llm.complete_json(CONCEPT_SYSTEM, parts, _concept_schema(), k.naming_max_tokens)
+    log.info("[timing] 1층(겹침): 대표 %d장 받기 끝 %.2fs · 타일 %d개 끝 %.2fs (%d KB · %s) · 호출 %.2fs", n_paths, t_got - t0,
+             len(sent), t2 - t0, sum(map(len, images)) // 1024, hashlib.sha256(b"".join(images)).hexdigest()[:12],
+             time.monotonic() - t2)
     raw = [c for c in out.get("concepts", []) if c.get("segments")]
     names = _unique([str(c["name"]) for c in raw])
     concepts = [Concept(name=n, confidence=_clamp(c["confidence"])) for n, c in zip(names, raw)]
@@ -228,13 +276,17 @@ def _build_embed_groups(members_by_group: dict[int, list[int]], X: np.ndarray) -
 def _sample_images(store: Store, gallery: str, rows, samples: dict[int, list[int]], long_edge: int) -> dict[int, list[bytes]]:
     """대표 사진 → LLM 에 보낼 JPEG. 경로는 한 번에 받고(배치 SELECT + 병렬 다운로드), 축소도 스레드로 겹친다."""
     wanted = sorted({rows[i].photo_id for rr in samples.values() for i in rr})
+    t0 = time.monotonic()
     paths = store.preview_paths(gallery, wanted) if wanted else {}
+    t1 = time.monotonic()
 
     def shrink(pid: str) -> tuple[str, bytes]:
         return pid, jpeg_bytes(paths[pid], long_edge)
 
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(paths)))) as pool:
         encoded = dict(pool.map(shrink, list(paths)))
+    log.info("[timing] 2층 대표: %d장 미리보기 %.2fs · 줄이기 %.2fs (%d KB)", len(paths), t1 - t0, time.monotonic() - t1,
+             sum(len(b) for b in encoded.values()) // 1024)
     return {gid: [encoded[rows[i].photo_id] for i in rr if rows[i].photo_id in encoded] for gid, rr in samples.items()}
 
 
@@ -244,6 +296,7 @@ def name_details(store: Store, gallery: str, grouped: Grouped, concepts: list[Co
     k = settings.knobs
     rows, X = grouped.rows, grouped.E
 
+    t_prep = time.monotonic()
     by_concept: dict[int, dict[int, list[int]]] = {}
     for i, r in enumerate(rows):
         by_concept.setdefault(concept_of_row[i], {}).setdefault(r.embed_group_id, []).append(i)
@@ -266,7 +319,9 @@ def name_details(store: Store, gallery: str, grouped: Grouped, concepts: list[Co
             covered += len(g.members)
             n_img += len(reps)
         targets[ci] = chosen
+    t_img = time.monotonic()
     images = _sample_images(store, gallery, rows, samples, k.naming_image_long_edge)
+    t_pool = time.monotonic()
 
     def one(ci: int) -> tuple[int, dict[int, dict] | None]:
         parts: list = [("text", f"컨셉: {concepts[ci].name}\n그룹 {len(targets[ci])}개의 대표 사진이다.")]
@@ -280,7 +335,11 @@ def name_details(store: Store, gallery: str, grouped: Grouped, concepts: list[Co
             wanted.add(g.embed_group_id)
         if not wanted:
             return ci, None                         # 호출하지 않았다
+        ts = time.monotonic()
         out = llm.complete_json(DETAIL_SYSTEM, parts, _detail_schema(), k.naming_max_tokens)
+        log.info("[timing] 2층 호출 컨셉 %d: 그룹 %d · 이미지 %d장 (%d KB) · 시작 +%.2fs · %.2fs", ci, len(wanted),
+                 sum(1 for kd, _ in parts if kd == "image"), sum(len(p) for kd, p in parts if kd == "image") // 1024,
+                 ts - t_pool, time.monotonic() - ts)
         got = {int(d["group_id"]): d for d in out.get("groups", []) if int(d["group_id"]) in wanted}
         if wanted - set(got):
             log.warning("[naming] 컨셉 '%s' 응답에 그룹 누락 %s — 최근접으로", concepts[ci].name, sorted(wanted - set(got)))
@@ -289,6 +348,9 @@ def name_details(store: Store, gallery: str, grouped: Grouped, concepts: list[Co
     # 1층끼리 독립이다 — 동시에 보낸다. 예외는 전파한다(2층 이름이 산출물 자체라 삼키지 않는다).
     with ThreadPoolExecutor(max_workers=max(1, min(k.naming_parallel, len(targets) or 1))) as pool:
         named_of = dict(pool.map(one, list(targets)))
+    log.info("[timing] 2층: 준비 %.2fs · 대표 %.2fs · 호출 %d회(동시 %d) %.2fs", t_img - t_prep, t_pool - t_img,
+             sum(1 for v in named_of.values() if v is not None), max(1, min(k.naming_parallel, len(targets) or 1)),
+             time.monotonic() - t_pool)
 
     assignments: list[ConceptAssignment] = []
     counts = {"vlm": 0, "nearest": 0}
