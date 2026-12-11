@@ -1,9 +1,10 @@
 """갤러리 잡 — Lambda handler 와 로컬 CLI 가 같은 `run()` 을 부른다.
 
-    미리보기 있는 사진 목록(다운로드 없음) → pipeline.run(구간 → 1층 → 2층 → 이름) → (실패면 잡에 error)
+    미리보기 있는 사진 목록(다운로드 없음) → pipeline.run(구간 → 1층 → 2층 → 이름) → (일시 오류가 아닌 실패면 잡에 error)
 
 잡 상태는 건드리지 않는다(#95, wes V16): wes 가 CATEGORIZING 으로 옮기며 부르고, 배정 행·백분위를 보고 DONE 을 찍는다.
-이 함수가 잡 테이블에 쓰는 것은 실패했을 때의 `error` 하나다. 잡(job_id)은
+이 함수가 잡 테이블에 쓰는 것은 실패했을 때의 `error` 하나다. 일시 오류(Bedrock 제한 · 연결 끊김, [transient])는 쓰지 않고
+올리기만 한다 — wes 가 실패 큐를 보고 다시 보내게. 잡(job_id)은
 naming(Bedrock)까지가 산출물이라 llm 없이는 시작하지 않는다 — 잡 없는 CLI 실행만 그룹화만으로 끝낼 수 있다.
 갤러리 전체를 매번 다시 계산하므로(수 초 + Bedrock 몇 번) 데드라인·잠금이 없다.
 """
@@ -14,6 +15,7 @@ import logging
 import time
 
 from categorize.config.settings import Settings
+from categorize.infrastructure import transient
 from categorize.repository import connection, jobs
 from categorize.repository.analysis import DbStore
 from categorize.repository.photos import load_db
@@ -40,7 +42,11 @@ def run(gallery_id: int, settings: Settings | None = None, job_id: int | None = 
                                   concept_count=concept_count, require_score=require_score)
         except BaseException as exc:  # noqa: BLE001 — SystemExit 포함, 잡에 실패를 남긴다
             if job_id is not None:
-                jobs.fail(conn, job_id, f"{type(exc).__name__}: {exc}")
+                if transient.is_transient(exc):
+                    log.warning("일시 오류 — 잡에 남기지 않고 올린다(wes 가 다시 보낸다): job=%s %s: %s",
+                                job_id, type(exc).__name__, exc)
+                else:
+                    jobs.fail(conn, job_id, f"{type(exc).__name__}: {exc}")
             raise
         result["elapsedSeconds"] = round(time.monotonic() - started, 1)
         log.info("완료: %s", result)
