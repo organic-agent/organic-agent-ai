@@ -1,5 +1,7 @@
 """추천 기본 점수(reco_base)와 컷 규격 점수 — 얼굴 값이 찬 갤러리에서만 쓰고, 아니면 예전 규칙 그대로."""
 
+import numpy as np
+
 from categorize.config.settings import Knobs
 from categorize.domain.analysis import PhotoAnalysis
 from categorize.service import reco
@@ -41,10 +43,19 @@ def test_gallery_without_face_values_keeps_old_rule_and_writes_no_reco_base():
 
 
 def test_coverage_below_threshold_counts_only_photos_the_face_stage_ran_on():
-    rows = [_row(str(i), i) for i in range(8)] + [_row("x", 8, face=False), _row("y", 9, face=False)]
-    assert reco.face_coverage(rows) == 0.8 and reco.set_reco_base(rows, K) is None
+    rows = [_row(str(i), i) for i in range(6)] + [_row(c, 6 + j, face=False) for j, c in enumerate("wxyz")]
+    assert reco.face_coverage(rows) == 0.6 and reco.set_reco_base(rows, K) is None
     rows[-1].sub_scores["face_n"] = 0          # 얼굴 없음으로 돈 사진은 "돈 것"이다
     assert reco.set_reco_base(rows, K) is not None
+
+
+def test_partly_missing_face_values_are_filled_from_the_burst_and_keep_reco_base():
+    rows = ([_row("open", 0, blink=0.1), _row("ambiguous", 0, blink=0.6, smile=0.1), _row("missing", 0, face=False),
+             _row("alone", 1, face=False)] + [_row(str(i), 2 + i) for i in range(6)])
+    assert reco.face_coverage(rows) == 0.8           # 예전 문턱 0.9 라면 갤러리 전체가 예전 식이었다
+    cut = reco.set_reco_base(rows, K)
+    assert cut is not None and all("reco_base" in r.sub_scores for r in rows)
+    assert cut["missing"] == np.median([cut["open"], cut["ambiguous"]])
 
 
 def test_scene_order_is_filter_then_burst_size_then_cut():
