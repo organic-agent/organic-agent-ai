@@ -2,18 +2,21 @@
 
     ARNIQA(spaq)                → technical_score
     CLIP ViT-L/14 + LAION MLP   → aesthetic_score
-        CLIP 벡터는 저장한다 (photo_analysis.clip_embedding) — categorize 가 재계산 없이 읽는다
+        CLIP 벡터는 DB 에 저장하지 않는다(wes V54 — 읽는 기능이 없다). 로컬 저장소만 실험용으로 파일에 남긴다
         같은 벡터에 텍스트 프롬프트를 대어 subjects(피사체)도 여기서
     고전 지표                    → sharpness · highlight_clip · shadow_clip · mean_luma · is_bw (sub_scores)
     얼굴 값(YuNet + MediaPipe)   → face_n · face_measured · eye_blink · eye_smile · smile (sub_scores, #164)
       face_source = lora 면      → YuNet 검출 뒤 값은 DINOv3 + LoRA 측정기가 잰다. 같은 키 + face_src · faces (GPU 이미지, #170)
-    → store.write_scores  (subjects · sub_scores · clip_embedding · pipeline_version 만)
+    → store.write_scores  (subjects · sub_scores · pipeline_version 만 — GPU 워커가 집은 사진은 write_claimed_scores)
 
 한 장은 한 번만 디코드해서(1024px PIL) 세 러너에 넘기고, CLIP 은 `clip_batch` 장씩, ARNIQA 는 `arniqa_batch` 장씩 한 forward 로
 묶는다(#51 · #68). 배치가 실패하면 그 묶음만 한 장씩으로 물러난다 — 한 장 실패가 묶음·잡을 죽이지 않는다.
 GPU(#68)에서는 디코드·classical 을 `decode_workers` 스레드가 두 묶음 앞서 준비한다 — 그러지 않으면 GPU 가 4 vCPU 의 JPEG
 디코드를 기다리며 논다. Lambda(CPU) 는 0 이라 예전처럼 한 스레드에서 순서대로.
-사진마다 독립이라 재개가 쉽다: 같은 PIPELINE_VERSION 이고 CLIP 벡터가 저장된 사진은 건너뛴다.
+준비 스레드 풀은 `Scorer` 가 들고 배치 사이에도 유지한다. 호출자(GPU 워커)가 `peek_next` 로 다음 배치를 알려 주면, 이번 배치의
+마지막 묶음들을 계산하는 동안 다음 배치의 첫 묶음들을 미리 준비해 둔다(③ 배치 경계 거품 — 전에는 배치마다 풀을 새로 만들어
+첫 묶음 준비를 메인 스레드가 그냥 기다렸다). 묶음 구성은 배치 안에서 그대로라 값은 바뀌지 않는다.
+사진마다 독립이라 재개가 쉽다: 같은 PIPELINE_VERSION 이 저장된 사진은 건너뛴다.
 `write_batch` 장마다 commit 하고, `remaining_seconds` 가 있으면(Lambda) 배치 경계에서 데드라인을 보고 멈춘다 —
 결과의 `stopped`·`remaining` 으로 드러나고, 재호출은 handler 의 몫이다(embedder #24 와 같은 규칙).
 임베더(DINOv3) 벡터 유무는 보지 않는다 — 그건 categorize 의 입력 조건이다.
@@ -140,9 +143,39 @@ class Scorer:
         self.device = getattr(self.laion, "device", None)
         self.tagger = SubjectsTagger(self.laion) if k.subjects_zero_shot else None
         self.face, self.face_lora = _load_face_measurer(k.face_source, k.face_values, k.device, k.fp16)
+        #: 준비 스레드 풀 — 배치 사이에 유지한다(③). `decode_workers` 가 0 이면 만들지 않는다.
+        self._pool: ThreadPoolExecutor | None = None
+        self._pool_workers = 0
+        #: 다음 배치를 위해 미리 건 준비 — {photo_id: (경로, Future)}. 같은 단계(`_carry_mode`)의 다음 `score()` 가 꺼내 쓴다.
+        self._carry: dict[str, tuple[str, Future]] = {}
+        self._carry_mode: str | None = None
         self.load_seconds = time.monotonic() - t0
         log.info("[score] 러너 로드 %.1fs · %s · clip_batch=%d arniqa_batch=%d fp16=%s decode_workers=%d",
                  self.load_seconds, _compute_env(self.device), k.clip_batch, k.arniqa_batch, k.fp16, k.decode_workers)
+
+    def _prep_pool(self, workers: int) -> ThreadPoolExecutor | None:
+        """배치 사이에 유지하는 준비 스레드 풀. 스레드 수가 바뀌면 새로 만든다."""
+        if workers <= 0:
+            return None
+        if self._pool is None or self._pool_workers != workers:
+            if self._pool is not None:
+                self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="prep")
+            self._pool_workers = workers
+        return self._pool
+
+    def _drop_carry(self) -> None:
+        """미리 건 준비를 버린다 — 다음 배치가 다른 단계이거나 오지 않을 때."""
+        for _, future in self._carry.values():
+            future.cancel()
+        self._carry, self._carry_mode = {}, None
+
+    def close(self) -> None:
+        """준비 스레드 풀을 닫는다. 워커가 끝날 때 · `run()` 이 직접 만든 Scorer 를 다 쓴 뒤 부른다."""
+        self._drop_carry()
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool, self._pool_workers = None, 0
 
     def warm_up(self) -> float:
         """cuda 일 때 더미 1장을 한 번 돌린다(#79) — cuDNN 자동 튜닝·가중치 페이지 캐시를 첫 실제 배치 앞에서 치른다.
@@ -200,9 +233,14 @@ class Scorer:
 
     def score(self, store: Store, gallery: str, todo: list[PhotoRef], settings: Settings, result: ScoreResult,
               stage: dict[str, float], remaining_seconds: Callable[[], float] | None = None,
-              mode: str = STAGE_FULL) -> None:
+              mode: str = STAGE_FULL, claimed: bool = False,
+              peek_next: Callable[[], list[PhotoRef] | None] | None = None) -> None:
         """`todo` 를 계산해 store 에 쓴다. result·stage 를 채운다(호출자가 만든 것).
-        `mode` 가 fast 면 1단계만 — 축소 디코드로 CLIP·피사체·미학만 내고 ARNIQA·화질 지표는 건너뛴다."""
+        `mode` 가 fast 면 1단계만 — 축소 디코드로 CLIP·피사체·미학만 내고 ARNIQA·화질 지표는 건너뛴다.
+        `claimed` 면 GPU 워커가 찜으로 집은 사진이다 — 잠긴 행을 건너뛰고 다시 쓰는 `write_claimed_scores` 로 쓴다.
+        `peek_next` 는 같은 단계의 다음 배치를 기다리지 않고 돌려준다(아직 모르면 None). 주면 이번 배치의 끝 무렵 빈 준비
+        자리에 다음 배치의 첫 묶음들을 건다 — 미리 준비하는 범위는 지금처럼 두 묶음 앞까지다. 다음 `score()` 가 그것을 꺼내 쓰고,
+        꺼내 쓴 장수는 `stage["carried"]` 다."""
         k = settings.knobs
         fast = mode == STAGE_FAST
         classical, laion, arniqa, tagger = self.classical, self.laion, self.arniqa, self.tagger
@@ -216,7 +254,10 @@ class Scorer:
         def flush(rows: list[PhotoAnalysis], clips: dict[str, np.ndarray]) -> None:
             ids = [r.photo_id for r in rows]
             C = np.stack([clips[i] for i in ids]) if ids else np.zeros((0, 768))
-            store.write_scores(gallery, rows, (ids, C))
+            if claimed:
+                store.write_claimed_scores(gallery, rows, (ids, C))
+            else:
+                store.write_scores(gallery, rows, (ids, C))
 
         def prepare(ref: PhotoRef) -> tuple[object, dict, float, object, object]:
             """CPU 만 쓰는 준비 — 디코드 1회 + classical + 러너별 전처리(CLIP 224 · ARNIQA uint8). 스레드에서 돈다 —
@@ -293,12 +334,51 @@ class Scorer:
         i = 0
         chunk_size = max(1, k.clip_batch)
         chunks = [todo[start:start + chunk_size] for start in range(0, len(todo), chunk_size)]
-        executor = ThreadPoolExecutor(max_workers=k.decode_workers) if k.decode_workers > 0 else None
+        executor = self._prep_pool(k.decode_workers)
         pending: dict[int, list[Future]] = {}
+        # 앞 배치가 미리 걸어 둔 준비를 넘겨받는다. 단계가 다르거나 이번 대상에 없는 사진의 준비는 버린다.
+        carry = self._carry if self._carry_mode == mode else {}
+        if carry is not self._carry:
+            self._drop_carry()
+        self._carry, self._carry_mode = {}, None
+        wanted = {ref.photo_id for ref in todo}
+        for pid in [pid for pid in carry if pid not in wanted]:
+            carry.pop(pid)[1].cancel()
+        carried = 0
+        next_chunks: list[list[PhotoRef]] | None = None
+
+        def take_or_submit(ref: PhotoRef) -> Future:
+            nonlocal carried
+            entry = carry.pop(ref.photo_id, None)
+            if entry is not None and entry[0] == ref.path:
+                carried += 1
+                return entry[1]
+            if entry is not None:
+                entry[1].cancel()
+            return executor.submit(prepare, ref)
 
         def prefetch(ci: int) -> None:
-            if executor is not None and ci < len(chunks) and ci not in pending:
-                pending[ci] = [executor.submit(prepare, ref) for ref in chunks[ci]]
+            nonlocal next_chunks
+            if executor is None:
+                return
+            if ci < len(chunks):
+                if ci not in pending:
+                    pending[ci] = [take_or_submit(ref) for ref in chunks[ci]]
+                return
+            # 이번 배치는 다 걸었다 — 남은 준비 자리에 다음 배치의 묶음을 건다(같은 단계일 때만, 호출자가 알려 줄 때만).
+            if peek_next is None or result.stopped:
+                return
+            if next_chunks is None:
+                upcoming = peek_next()
+                if not upcoming:
+                    return
+                next_chunks = [upcoming[start:start + chunk_size] for start in range(0, len(upcoming), chunk_size)]
+            nci = ci - len(chunks)
+            if nci < len(next_chunks):
+                for ref in next_chunks[nci]:
+                    if ref.photo_id not in self._carry:
+                        self._carry[ref.photo_id] = (ref.path, executor.submit(prepare, ref))
+                self._carry_mode = mode
 
         try:
             for ci, chunk in enumerate(chunks):
@@ -353,11 +433,16 @@ class Scorer:
                 if result.stopped:
                     break
         finally:
-            if executor is not None:
-                executor.shutdown(wait=False, cancel_futures=True)
+            # 이번 배치에서 꺼내 쓰지 않은 준비만 거둔다(멈춤 · 예외). 풀과 다음 배치 몫(`self._carry`)은 남긴다.
+            for futures in pending.values():
+                for future in futures:
+                    future.cancel()
+            for _, future in carry.values():
+                future.cancel()
 
         result.remaining = len(todo) - done
         stage["photos"] = t_photo
+        stage["carried"] = float(carried)
         stage.update(t_stage)
 
     def score_quality(self, store: Store, gallery: str, todo: list[PhotoRef], settings: Settings, result: ScoreResult,
@@ -366,10 +451,17 @@ class Scorer:
         계산 중에는 행을 잠그지 않는다(wes #274 R-2-2 방식 B).
 
         CLIP·피사체는 1단계가 이미 냈다. 한 장이 실패해도 그 장은 빈 점수로 끝 표시만 남긴다 — `error` 에 쓰면 폴더 대상에서
-        빠지고, 끝 표시를 안 하면 다시 집혀 영원히 돈다. 디코드는 `decode_workers` 스레드가 나눠 한다."""
+        빠지고, 끝 표시를 안 하면 다시 집혀 영원히 돈다.
+
+        CPU 준비(1024 디코드 · classical · 얼굴 검출 · ARNIQA 전처리)와 GPU 계산(얼굴 측정기 · ARNIQA)을 겹친다 — 배치 전체의 준비를
+        `decode_workers` 스레드에 한꺼번에 맡기고, `arniqa_batch` 장 묶음이 준비되는 대로 GPU 에 넘긴다(`score` 가 #68 부터 쓰는 방식).
+        전에는 배치 전체 준비가 끝난 뒤에야 GPU 를 돌려 그동안 GPU 가 놀았다(dev GPU 1대 · 5갤러리: 장당 준비 약 30ms 와 GPU 약 20ms 가
+        더해져 50ms). 묶음은 `todo` 순서대로 `arniqa_batch` 장씩이라 실패한 장이 없으면 ARNIQA 묶음 구성은 전과 같다. 얼굴 측정기는
+        배치 전체 대신 묶음마다 부른다. `decode` 는 GPU 가 다음 묶음의 준비를 기다린 벽시계다(겹친 준비 시간은 들어가지 않는다)."""
         k = settings.knobs
         classical, arniqa = self.classical, self.arniqa
         stage["load"] = self.load_seconds
+        self._drop_carry()   # 미리 건 준비는 한 번에 · 1단계 몫이다 — 2단계는 쓰지 않는다
         t_stage = {"decode": 0.0, "face_lora": 0.0, "arniqa": 0.0, "write": 0.0}
 
         def prepare(ref: PhotoRef):
@@ -382,34 +474,7 @@ class Scorer:
             except Exception as exc:  # noqa: BLE001 — 한 장 실패가 묶음을 죽이면 안 된다
                 return exc
 
-        t = time.monotonic()
-        if k.decode_workers > 0:
-            with ThreadPoolExecutor(max_workers=k.decode_workers) as executor:
-                prepared = list(executor.map(safe_prepare, todo))
-        else:
-            prepared = [safe_prepare(ref) for ref in todo]
-        t_stage["decode"] = time.monotonic() - t
-
-        t = time.monotonic()
-        result.faces_filled += self.fill_faces([item[1] for item in prepared if not isinstance(item, Exception)])
-        t_stage["face_lora"] = time.monotonic() - t
-
-        scores: dict[str, dict] = {}
-        alive: list[tuple[PhotoRef, object, dict, object]] = []
-        for ref, item in zip(todo, prepared):
-            if isinstance(item, Exception):
-                log.warning("[score] 화질 점수 디코드 실패 %s (%s) — 빈 점수로 끝 표시", ref.photo_id, item)
-                scores[ref.photo_id] = {}
-                result.quality_failed.append(ref.photo_id)
-                continue
-            img, cl, arniqa_x = item
-            alive.append((ref, img, cl, arniqa_x))
-            scores[ref.photo_id] = dict(cl)
-
-        t = time.monotonic()
-        step = max(1, k.arniqa_batch)
-        for start in range(0, len(alive), step):
-            group = alive[start:start + step]
+        def score_arniqa(group: list[tuple[PhotoRef, object, dict, object]]) -> None:
             try:
                 for (ref, _, _, _), tech in zip(group, arniqa.score_prepared([x for _, _, _, x in group])):
                     scores[ref.photo_id]["technical_score"] = tech["technical_score"]
@@ -421,7 +486,41 @@ class Scorer:
                     except Exception as exc1:  # noqa: BLE001
                         log.warning("[score] ARNIQA 실패 %s (%s) — 화질 지표만 남긴다", ref.photo_id, exc1)
                         result.quality_failed.append(ref.photo_id)
-        t_stage["arniqa"] = time.monotonic() - t
+
+        scores: dict[str, dict] = {}
+        step = max(1, k.arniqa_batch)
+        executor = ThreadPoolExecutor(max_workers=k.decode_workers) if k.decode_workers > 0 else None
+        try:
+            futures = [executor.submit(safe_prepare, ref) for ref in todo] if executor is not None else None
+            for start in range(0, len(todo), step):
+                chunk = todo[start:start + step]
+                t = time.monotonic()
+                prepared = ([futures[start + j].result() for j in range(len(chunk))] if futures is not None
+                            else [safe_prepare(ref) for ref in chunk])
+                t_stage["decode"] += time.monotonic() - t
+
+                t = time.monotonic()
+                result.faces_filled += self.fill_faces([item[1] for item in prepared if not isinstance(item, Exception)])
+                t_stage["face_lora"] += time.monotonic() - t
+
+                alive: list[tuple[PhotoRef, object, dict, object]] = []
+                for ref, item in zip(chunk, prepared):
+                    if isinstance(item, Exception):
+                        log.warning("[score] 화질 점수 디코드 실패 %s (%s) — 빈 점수로 끝 표시", ref.photo_id, item)
+                        scores[ref.photo_id] = {}
+                        result.quality_failed.append(ref.photo_id)
+                        continue
+                    img, cl, arniqa_x = item
+                    alive.append((ref, img, cl, arniqa_x))
+                    scores[ref.photo_id] = dict(cl)
+
+                t = time.monotonic()
+                if alive:
+                    score_arniqa(alive)
+                t_stage["arniqa"] += time.monotonic() - t
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
 
         t = time.monotonic()
         store.write_quality(gallery, scores)
@@ -434,10 +533,13 @@ class Scorer:
 
 def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, force: bool = False,
         remaining_seconds: Callable[[], float] | None = None, since: datetime | None = None,
-        scorer: Scorer | None = None, stage: str = STAGE_FULL) -> dict:
+        scorer: Scorer | None = None, stage: str = STAGE_FULL, claimed: bool = False,
+        peek_next: Callable[[], list[PhotoRef] | None] | None = None) -> dict:
     """`since` 가 있으면 그 시각 이후에 쓴 점수만 "있음"으로 친다 — force 실행의 시작 시각을 재호출·샤드에 넘겨,
     force 를 잃어도 이번 실행 전 점수는 다시 계산한다(#54). force 는 since 없는 로컬 전체 재계산.
-    `scorer` 를 주면 러너를 다시 올리지 않는다(#75, GPU 워커) — 없으면 여기서 하나 만든다(대상이 있을 때만)."""
+    `scorer` 를 주면 러너를 다시 올리지 않는다(#75, GPU 워커) — 없으면 여기서 하나 만든다(대상이 있을 때만).
+    `claimed` 는 GPU 워커가 찜으로 집은 사진이라는 표시다 — 1단계 · 한 번에 결과를 `write_claimed_scores` 로 쓴다.
+    `peek_next` 는 `Scorer.score` 로 넘긴다(다음 배치 미리 준비 — GPU 워커). 여기서 만든 Scorer 는 끝나면 닫는다."""
     started = time.monotonic()
     result = ScoreResult(gallery=gallery, targets=len(refs))
     stage_times: dict[str, float] = {}
@@ -452,24 +554,29 @@ def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, fo
 
     if force:
         # 재개 판정을 건너뛴다 — store 를 읽지 않는다(#81: 워커는 gallery 자리에 라벨을 넘기므로 갤러리 조회가 있어선 안 된다)
-        previous, prev_clip = {}, set()
+        previous = {}
     else:
         previous = {r.photo_id: r for r in store.read_analysis(gallery) if fresh(r)}
-        prev_clip = set(store.read_clip_embeddings(gallery)[0])
-    todo = [r for r in refs if r.photo_id not in previous or r.photo_id not in prev_clip]
+    todo = [r for r in refs if r.photo_id not in previous]
     result.skipped = len(refs) - len(todo)
     log.info("[score] 갤러리 %s: 대상 %d장, 이미 점수 있음 %d장", gallery, len(refs), result.skipped)
     if not todo:
         result.elapsed_seconds = time.monotonic() - started
         return result.to_dict()
 
+    own = scorer is None
     scorer = scorer or Scorer(settings)
-    if stage == STAGE_QUALITY:
-        result.stage = STAGE_QUALITY
-        scorer.score_quality(store, gallery, todo, settings, result, stage_times)
-    else:
-        result.stage = stage
-        scorer.score(store, gallery, todo, settings, result, stage_times, remaining_seconds=remaining_seconds, mode=stage)
+    try:
+        if stage == STAGE_QUALITY:
+            result.stage = STAGE_QUALITY
+            scorer.score_quality(store, gallery, todo, settings, result, stage_times)
+        else:
+            result.stage = stage
+            scorer.score(store, gallery, todo, settings, result, stage_times, remaining_seconds=remaining_seconds,
+                         mode=stage, claimed=claimed, peek_next=peek_next)
+    finally:
+        if own:
+            scorer.close()
     result.per_stage_seconds = stage_times
     result.elapsed_seconds = time.monotonic() - started
     return result.to_dict()

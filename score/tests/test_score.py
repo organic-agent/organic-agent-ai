@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import sys
 import types
 from pathlib import Path
@@ -259,6 +260,112 @@ def test_decode_prefetch_threads_give_same_result_and_keep_order(tmp_path, fake_
     assert [i for i in ids if i != broken.photo_id] == [r.photo_id for r in refs if r is not broken]
 
 
+def _count_measures(monkeypatch):
+    """준비(1024 디코드)가 사진마다 몇 번 돌았는지 센다 — 경로별."""
+    counts: dict[str, int] = {}
+    original = pipeline.load_image
+
+    def load_image(path, *a, **kw):
+        counts[str(path)] = counts.get(str(path), 0) + 1
+        return original(path, *a, **kw)
+
+    monkeypatch.setattr(pipeline, "load_image", load_image)
+    return counts
+
+
+def _carry_settings(settings):
+    return Settings(out_root=settings.out_root, dataset_root=settings.dataset_root,
+                    knobs=Knobs(write_batch=4, clip_batch=2, decode_workers=3))
+
+
+def test_next_batch_prep_is_started_during_this_batch_and_used_once(tmp_path, fake_runners, monkeypatch):
+    """③: 다음 배치를 알려 주면 이번 배치 끝 무렵 그 첫 두 묶음(clip_batch 2 × 앞서 준비 2)을 미리 준비하고, 다음 호출이 그것을
+    꺼내 쓴다. 사진마다 준비는 한 번이고, 배치 안 묶음 구성은 그대로다."""
+    store, refs, _, settings = _world(tmp_path, n=12)
+    settings = _carry_settings(settings)
+    scorer = pipeline.Scorer(settings)
+    counts = _count_measures(monkeypatch)
+    first, second = refs[:6], refs[6:]
+
+    a = pipeline.run(store, "g", first, settings, force=True, scorer=scorer, peek_next=lambda: second)
+    assert set(scorer._carry) == {r.photo_id for r in second[:4]}
+    b = pipeline.run(store, "g", second, settings, force=True, scorer=scorer)
+
+    assert a["processed"] == b["processed"] == 6 and a["failed"] == b["failed"] == []
+    assert a["perStageSeconds"]["carried"] == 0 and b["perStageSeconds"]["carried"] == 4
+    assert fake_runners.batch_sizes == [2, 2, 2, 2, 2, 2]
+    assert sorted(counts.values()) == [1] * 12          # 미리 한 준비를 다시 하지 않는다
+    assert scorer._carry == {}
+    scorer.close()
+
+
+def test_carried_prep_is_dropped_when_the_next_call_is_another_batch_or_stage(tmp_path, fake_runners, monkeypatch):
+    store, refs, _, settings = _world(tmp_path, n=12)
+    settings = _carry_settings(settings)
+    scorer = pipeline.Scorer(settings)
+    first, promised, actual = refs[:4], refs[4:8], refs[8:]
+
+    pipeline.run(store, "g", first, settings, force=True, scorer=scorer, peek_next=lambda: promised)
+    assert set(scorer._carry) == {r.photo_id for r in promised}
+    other = pipeline.run(store, "g", actual, settings, force=True, scorer=scorer)
+    assert other["processed"] == 4 and other["perStageSeconds"]["carried"] == 0 and scorer._carry == {}
+
+    pipeline.run(store, "g", first, settings, force=True, scorer=scorer, peek_next=lambda: promised)
+    quality = pipeline.run(store, "g", promised, replace(settings, knobs=replace(settings.knobs, split=True)), force=True,
+                           scorer=scorer, stage=pipeline.STAGE_QUALITY)
+    assert quality["processed"] == 4 and scorer._carry == {}   # 2단계는 미리 한 준비를 쓰지 않고 버린다
+    scorer.close()
+
+
+def test_no_carry_until_the_next_batch_is_known_and_none_without_prefetch_threads(tmp_path, fake_runners):
+    store, refs, _, settings = _world(tmp_path, n=8)
+    carry_settings = _carry_settings(settings)
+    scorer = pipeline.Scorer(carry_settings)
+    pipeline.run(store, "g", refs[:4], carry_settings, force=True, scorer=scorer, peek_next=lambda: None)
+    assert scorer._carry == {}
+    scorer.close()
+
+    serial = pipeline.Scorer(settings)                    # decode_workers 0(Lambda) — 준비 스레드가 없으면 미리 하지 않는다
+    result = pipeline.run(store, "g", refs[:4], settings, force=True, scorer=serial, peek_next=lambda: refs[4:])
+    assert result["processed"] == 4 and serial._carry == {}
+
+
+def test_worker_peek_hands_over_the_next_batch_only_when_downloaded_and_same_stage():
+    from concurrent.futures import Future
+
+    from score.service import worker as gpu_worker
+
+    refs = _refs(1, 2)
+    lane = SimpleNamespace(stage=pipeline.STAGE_FULL)
+    waiting = Future()
+    assert gpu_worker._peek(waiting, lane, pipeline.STAGE_FULL)() is None          # 아직 내려받는 중
+    assert gpu_worker._peek(None, lane, pipeline.STAGE_FULL)() is None
+    done = Future()
+    done.set_result(refs)
+    assert gpu_worker._peek(done, lane, pipeline.STAGE_FULL)() == refs
+    lane.stage = pipeline.STAGE_QUALITY                                              # 다음이 2단계 배치면 미리 하지 않는다
+    assert gpu_worker._peek(done, lane, pipeline.STAGE_FULL)() is None
+    failed = Future()
+    failed.set_exception(RuntimeError("s3"))
+    assert gpu_worker._peek(failed, SimpleNamespace(stage=pipeline.STAGE_FULL), pipeline.STAGE_FULL)() is None
+
+
+def test_gpu_worker_hands_the_other_lanes_batch_to_the_scorer(fake_worker, monkeypatch):
+    w = fake_worker
+    w["queue"] = [_refs(1, 2), _refs(3, 4)]
+    seen = []
+    original = w["module"].pipeline.run
+
+    def run(store, gallery, refs, settings, force=False, scorer=None, **kw):
+        seen.append(kw.get("peek_next"))
+        return original(store, gallery, refs, settings, force=force, scorer=scorer, **kw)
+
+    monkeypatch.setattr(w["module"].pipeline, "run", run)
+    w["module"].loop(w["settings"], stop_on_idle=False, max_batches=2)
+
+    assert len(seen) == 2 and all(callable(p) for p in seen)
+
+
 def test_arniqa_batches_group_by_shape_and_keep_order(tmp_path):
     """실제 ArniqaRunner.score_batch — 모델은 가짜(입력 합을 점수로), 크기가 다른 장이 섞여도 순서가 지켜진다."""
     import torch
@@ -312,6 +419,26 @@ def test_classical_measure_same_for_path_and_decoded_image(tmp_path):
     path = tmp_path / "n.jpg"
     Image.fromarray(rng.integers(0, 255, (400, 600, 3), dtype=np.uint8)).save(path, quality=95)
     assert classical.measure(str(path)) == classical.measure(images.load_image(str(path)))
+
+
+def test_classical_sharpness_is_the_same_as_the_scipy_laplacian_it_replaced(tmp_path):
+    """선명도는 OpenCV 로 잰다(③ A). 바꾸기 전 scipy.ndimage.laplace(mode="reflect")와 배열 · 분산이 비트까지 같아야
+    갤러리 안 상대 비교와 근거 문장이 바뀌지 않는다. 가장자리(반사)가 다르면 홀수 크기 · 1픽셀 줄무늬에서 드러난다."""
+    from scipy.ndimage import laplace
+
+    from score.service import classical
+
+    rng = np.random.default_rng(7)
+    for h, w in [(1, 1), (2, 3), (7, 5), (683, 1024), (1024, 577)]:
+        gray = rng.integers(0, 256, (h, w)).astype(np.float32)
+        gray[:, :1] = 255.0   # 가장자리 줄무늬 — 반사 방식이 다르면 여기서 값이 갈린다
+        assert np.array_equal(classical.laplacian(gray), laplace(gray)), (h, w)
+
+    path = tmp_path / "s.jpg"
+    Image.fromarray(rng.integers(0, 255, (700, 1100, 3), dtype=np.uint8)).save(path, quality=90)
+    img = Image.open(path).convert("RGB").resize((1024, 652))
+    gray = np.asarray(img.convert("L"), dtype=np.float32)
+    assert classical.measure(img)["sharpness"] == float(laplace(gray).var())
 
 
 # ── categorize 와의 계약 ───────────────────────────────────────────────────────
@@ -430,24 +557,28 @@ class _Conn:
         pass
 
 
-def test_claim_batch_locks_photo_analysis_rows_without_embedding_and_skips_locked():
+def test_claim_batch_marks_a_lease_and_commits_without_holding_locks():
+    """1단계도 2단계와 같은 찜 방식(wes V54): 찜을 찍고 곧바로 commit — 계산하는 동안 행을 잠그지 않아 categorize 의 폴더 묶음
+    쓰기가 기다리지 않는다. 끝 표시는 pipeline_version 이다(CLIP 벡터를 저장하지 않는다)."""
     from score.repository.store import DbStore
 
     conn = _Conn(rows=[(11, "previews/a.jpg", None, "Canon", "R5"), (12, "previews/b.jpg", None, None, None)])
     store = DbStore(SimpleNamespace(), conn)
 
-    refs = store.claim_batch(32, exclude=[99])
+    refs = store.claim_batch(32, exclude=[99], lease_seconds=120)
 
     sql, params = conn.executed[0]
     assert "FROM photo_analysis a" in sql and "FOR UPDATE OF a SKIP LOCKED" in sql
-    assert "a.embedding IS NOT NULL AND a.clip_embedding IS NULL" in sql
+    assert "a.embedding IS NOT NULL AND a.pipeline_version IS NULL AND a.error IS NULL" in sql
+    assert "a.clip_claimed_at IS NULL OR a.clip_claimed_at < now() - make_interval(secs => %s)" in sql
+    assert "SET clip_claimed_at = now()" in sql and "clip_embedding" not in sql
     assert "p.preview_key IS NOT NULL" in sql and "p.deleted_at IS NULL" in sql and "g.deleted_at IS NULL" in sql
     assert "status" not in sql                                    # v2: status 는 보지 않는다
     assert "ORDER BY a.photo_id" in sql and "OFFSET 0" in sql     # wes #274 D-3: 부분 인덱스에서 출발, 사진은 한 장씩
     assert "gallery_id, p.id" not in sql                          # 사진 표를 갤러리 순으로 처음부터 걷지 않는다
-    assert params == ([99], 32)
+    assert params == (120, [99], 32)
     assert [(r.photo_id, r.preview_key, r.camera) for r in refs] == [("11", "previews/a.jpg", "Canon R5"), ("12", "previews/b.jpg", None)]
-    assert conn.commits == 0                                      # 잠금은 호출자가 commit/rollback 할 때까지
+    assert conn.commits == 1                                      # 잠금은 찜 한 문장 동안만
 
 
 def test_load_db_and_load_by_ids_do_not_depend_on_embedded_status():
@@ -476,7 +607,7 @@ def fake_worker(monkeypatch, tmp_path):
         def __init__(self, settings, connection):
             pass
 
-        def claim_batch(self, n, exclude=None):
+        def claim_batch(self, n, exclude=None, lease_seconds=120):
             state["excludes"].append(list(exclude or []))
             batch = state["queue"].pop(0) if state["queue"] else []
             state["claims"].append(len(batch))
@@ -502,6 +633,7 @@ def fake_worker(monkeypatch, tmp_path):
 
     def run(store, gallery, refs, settings, force=False, scorer=None, **kw):
         state.setdefault("stages", []).append(kw.get("stage"))
+        state.setdefault("claimed", []).append(kw.get("claimed"))
         state["runs"].append([r.photo_id for r in refs])
         if any(r.photo_id == "boom" for r in refs):
             raise RuntimeError("batch boom")
@@ -512,7 +644,7 @@ def fake_worker(monkeypatch, tmp_path):
     monkeypatch.setattr(gpu_worker, "DbStore", Store)
     monkeypatch.setattr(gpu_worker, "PreviewStorage", lambda bucket: None)
     monkeypatch.setattr(gpu_worker, "download_previews", lambda storage, refs, d, workers=8, missing=None: refs)
-    monkeypatch.setattr(gpu_worker.pipeline, "Scorer", lambda settings: SimpleNamespace(warm_up=lambda: 0.0))
+    monkeypatch.setattr(gpu_worker.pipeline, "Scorer", lambda settings: SimpleNamespace(warm_up=lambda: 0.0, close=lambda: None))
     monkeypatch.setattr(gpu_worker.pipeline, "run", run)
     monkeypatch.setattr(gpu_worker, "stop_self", lambda: state.__setitem__("stopped", state["stopped"] + 1) or True)
     monkeypatch.setattr(gpu_worker.time, "sleep", lambda s: None)
@@ -554,13 +686,13 @@ def test_gpu_worker_rolls_back_failed_batch_and_excludes_poison_photos(fake_work
 
 
 def test_claim_batch_skips_rows_marked_with_error():
-    """wes V15(#85): error 가 찍힌 행은 집지 않는다 — 부분 인덱스 idx_photo_analysis_unscored 와 같은 조건."""
+    """wes V15(#85): error 가 찍힌 행은 집지 않는다 — 부분 인덱스 idx_photo_analysis_score_pending(V54)과 같은 조건."""
     from score.repository.store import DbStore
 
     conn = _Conn(rows=[])
     DbStore(SimpleNamespace(), conn).claim_batch(32)
     sql, _ = conn.executed[0]
-    assert "a.clip_embedding IS NULL AND a.error IS NULL" in sql
+    assert "a.pipeline_version IS NULL AND a.error IS NULL" in sql
 
 
 def test_write_errors_upserts_error_and_leaves_commit_to_caller():
@@ -735,19 +867,19 @@ def test_gpu_worker_runs_real_pipeline_with_label_gallery(fake_runners, tmp_path
         def __init__(self, settings, connection):
             pass
 
-        def claim_batch(self, n, exclude=None):
+        def claim_batch(self, n, exclude=None, lease_seconds=120):
             return queue.pop(0) if queue else []
 
         def read_analysis(self, gallery):
             int(gallery)                                    # 실제 DbStore 와 같은 캐스팅
             return []
 
-        def read_clip_embeddings(self, gallery):
-            int(gallery)
-            return [], np.zeros((0, 0))
-
         def write_scores(self, gallery, rows, clips):
+            raise AssertionError("워커가 집은 사진은 write_claimed_scores 로 쓴다")
+
+        def write_claimed_scores(self, gallery, rows, clips):
             written.extend(r.photo_id for r in rows)
+            return {r.photo_id for r in rows}
 
         def rollback(self):
             pass
@@ -851,6 +983,74 @@ def test_quality_stage_merges_arniqa_and_classical_and_marks_done_even_on_failur
     assert "technical_score" not in back[broken.photo_id].sub_scores
 
 
+def _quality_overlap_settings(settings, arniqa_batch=2, decode_workers=2):
+    from dataclasses import replace
+
+    return replace(settings, knobs=replace(settings.knobs, split=True, arniqa_batch=arniqa_batch, decode_workers=decode_workers))
+
+
+def test_quality_stage_hands_each_ready_group_to_gpu_while_the_rest_is_still_preparing(tmp_path, fake_runners, monkeypatch):
+    """2단계: 배치 전체의 CPU 준비가 끝나기 전에 먼저 준비된 묶음이 GPU(ARNIQA)로 간다 — 준비와 GPU 계산이 겹친다.
+    마지막 장의 준비는 GPU 가 첫 묶음을 받을 때까지 기다린다. 겹치지 않으면(전체 준비 뒤 GPU) 기다림이 시간 초과로 끝난다."""
+    import threading
+
+    store, refs, scored, settings = _world(tmp_path)
+    new = refs[len(scored):]
+    settings = _quality_overlap_settings(settings)
+    pipeline.run(store, "g", new, settings, force=True, stage=pipeline.STAGE_FAST)
+    gpu_started = threading.Event()
+    calls, waited = [], []
+    lock = threading.Lock()
+    classical = sys.modules["score.service.classical"]
+    measure = classical.measure
+
+    def slow_last(source):
+        with lock:
+            calls.append(1)
+            last = len(calls) == len(new)
+        if last:
+            waited.append(gpu_started.wait(timeout=2))
+        return measure(source)
+
+    monkeypatch.setattr(classical, "measure", slow_last)
+    score_prepared = fake_runners.arniqa.score_prepared
+    monkeypatch.setattr(fake_runners.arniqa, "score_prepared", lambda xs: gpu_started.set() or score_prepared(xs))
+
+    result = pipeline.run(store, "g", new, settings, force=True, stage=pipeline.STAGE_QUALITY)
+
+    assert waited == [True] and result["processed"] == len(new)
+    assert fake_runners.arniqa.batch_sizes == [2, 2, 2]
+
+
+def test_quality_stage_keeps_each_photo_with_its_own_scores_when_groups_overlap(tmp_path, fake_runners, monkeypatch):
+    """묶음을 나눠 겹쳐도 사진마다 제 점수가 붙는다(화질 지표 · ARNIQA). 디코드에 실패한 장은 그 묶음에서만 빠지고 빈 점수로 끝 표시."""
+    from PIL import Image
+
+    store, refs, scored, settings = _world(tmp_path)
+    new = refs[len(scored):]
+    for i, ref in enumerate(new):
+        Image.new("RGB", (32, 32), (10 + 30 * i, 0, 0)).save(ref.path)
+    settings = _quality_overlap_settings(settings, arniqa_batch=2, decode_workers=3)
+    pipeline.run(store, "g", new, settings, force=True, stage=pipeline.STAGE_FAST)
+    broken = new[3]
+    Path(broken.path).write_bytes(b"not a jpeg")
+    red = lambda source: source.convert("RGB").getpixel((0, 0))[0]  # noqa: E731
+    monkeypatch.setattr(sys.modules["score.service.classical"], "measure", lambda source: {"sharpness": float(red(source))})
+    monkeypatch.setattr(fake_runners.arniqa, "prepare", red)
+    monkeypatch.setattr(fake_runners.arniqa, "score_prepared", lambda xs: [{"technical_score": x / 255} for x in xs])
+
+    result = pipeline.run(store, "g", new, settings, force=True, stage=pipeline.STAGE_QUALITY)
+
+    assert result["qualityFailed"] == [broken.photo_id] and result["processed"] == len(new)
+    back = {r.photo_id: r.sub_scores for r in store.read_analysis("g")}
+    for ref in new:
+        sub = back[ref.photo_id]
+        if ref is broken:
+            assert "technical_score" not in sub and "sharpness" not in sub
+        else:
+            assert sub["technical_score"] == pytest.approx(sub["sharpness"] / 255) and sub["sharpness"] == 10 + 30 * new.index(ref)
+
+
 def test_write_scores_merges_sub_scores_and_stamps_quality_only_when_included():
     from score.repository.store import DbStore
 
@@ -861,6 +1061,8 @@ def test_write_scores_merges_sub_scores_and_stamps_quality_only_when_included():
     DbStore(SimpleNamespace(), conn).write_scores("g", rows, (["11", "12"], np.zeros((2, 4))))
 
     sql, params = conn.executed[0]
+    assert "clip_embedding" not in sql and "clip_claimed_at = NULL" in sql   # wes V54: 벡터는 쓰지 않는다
+    assert all(len(p) == 5 for p in params)
     assert "sub_scores = photo_analysis.sub_scores || EXCLUDED.sub_scores" in sql
     assert "CASE WHEN %s THEN now() END" in sql
     assert "quality_scored_at = COALESCE(EXCLUDED.quality_scored_at, photo_analysis.quality_scored_at)" in sql
@@ -876,7 +1078,7 @@ def test_claim_quality_batch_marks_a_lease_and_commits_without_holding_locks():
     refs = DbStore(SimpleNamespace(), conn).claim_quality_batch(32, exclude=[5], lease_seconds=120)
 
     sql, params = conn.executed[0]
-    assert "a.clip_embedding IS NOT NULL AND a.quality_scored_at IS NULL AND a.error IS NULL" in sql
+    assert "a.pipeline_version IS NOT NULL AND a.quality_scored_at IS NULL AND a.error IS NULL" in sql
     assert "a.quality_claimed_at IS NULL OR a.quality_claimed_at < now() - make_interval(secs => %s)" in sql
     assert "FOR UPDATE OF a SKIP LOCKED" in sql and "SET quality_claimed_at = now()" in sql and "OFFSET 0" in sql
     assert params == (120, [5], 32)
@@ -913,6 +1115,42 @@ def test_write_quality_gives_up_after_retries_and_leaves_lease_to_expire():
     assert len(conn.executed) == WRITE_QUALITY_RETRIES + 1 and len(sleeps) == WRITE_QUALITY_RETRIES
 
 
+def test_write_claimed_scores_writes_only_lockable_rows_and_retries_the_rest():
+    """워커가 집은 1단계 점수도 잠긴 행(categorize 가 폴더 묶음을 쓰는 중)은 기다리지 않고 건너뛴 뒤 다시 쓴다(wes V54)."""
+    from score.repository.store import DbStore
+
+    conn = _Conn(returning=[[(11,)], [(12,)]])                    # 첫 시도엔 11만 잠겼고, 다음 시도에 12
+    rows = [PhotoAnalysis(photo_id="11", subjects="couple", sub_scores={"aesthetic_score": 5.0}, pipeline_version=PIPELINE_VERSION,
+                          quality_scored=False),
+            PhotoAnalysis(photo_id="12", subjects="groom", sub_scores={"technical_score": 0.5}, pipeline_version=PIPELINE_VERSION)]
+    sleeps = []
+    written = DbStore(SimpleNamespace(), conn).write_claimed_scores("worker", rows, (["11", "12"], np.zeros((2, 4))),
+                                                                    sleep=sleeps.append)
+
+    assert written == {"11", "12"}
+    first_sql, first_params = conn.executed[0]
+    assert "FOR UPDATE OF a SKIP LOCKED" in first_sql and "clip_claimed_at = NULL" in first_sql
+    assert "sub_scores = a.sub_scores || v.patch::jsonb" in first_sql and "pipeline_version = v.pipeline_version" in first_sql
+    assert "CASE WHEN v.quality THEN now() ELSE a.quality_scored_at END" in first_sql
+    assert "clip_embedding" not in first_sql
+    assert first_params == ([11, 12], ["couple", "groom"], ['{"aesthetic_score": 5.0}', '{"technical_score": 0.5}'],
+                            [PIPELINE_VERSION, PIPELINE_VERSION], [False, True])
+    assert conn.executed[1][1][0] == [12]                         # 남은 행만 다시
+    assert len(sleeps) == 1 and conn.commits == 2
+
+
+def test_write_claimed_scores_gives_up_after_retries_and_leaves_lease_to_expire():
+    from score.repository.store import DbStore, WRITE_QUALITY_RETRIES
+
+    conn = _Conn(returning=[[] for _ in range(WRITE_QUALITY_RETRIES + 1)])
+    rows = [PhotoAnalysis(photo_id="31", subjects="couple", sub_scores={}, pipeline_version=PIPELINE_VERSION, quality_scored=False)]
+    sleeps = []
+    written = DbStore(SimpleNamespace(), conn).write_claimed_scores("worker", rows, sleep=sleeps.append)
+
+    assert written == set()
+    assert len(conn.executed) == WRITE_QUALITY_RETRIES + 1 and len(sleeps) == WRITE_QUALITY_RETRIES
+
+
 def test_gpu_worker_split_does_stage_one_first_then_quality_when_it_runs_dry(fake_worker):
     w = fake_worker
     w["settings"] = _split_settings(w["settings"])
@@ -923,7 +1161,21 @@ def test_gpu_worker_split_does_stage_one_first_then_quality_when_it_runs_dry(fak
 
     assert w["runs"] == [["1", "2"], ["1", "2"]]
     assert w["stages"] == [pipeline.STAGE_FAST, pipeline.STAGE_QUALITY]
+    assert w["claimed"] == [True, True]                            # 찜으로 집은 사진 — write_claimed_scores 로 쓴다
     assert summary["batches"] == 2
+
+
+def test_gpu_worker_in_one_pass_mode_still_drains_photos_left_with_only_stage_one(fake_worker):
+    """한 번에 계산(split 끔): 1단계 대기는 한 번에(full) 계산하고, 그게 비면 두 단계로 돌던 때 1단계만 끝난 사진의 화질 점수를 낸다."""
+    w = fake_worker
+    w["queue"] = [_refs(1, 2)]
+    w["quality_queue"] = [_refs(3)]
+
+    summary = w["module"].loop(w["settings"], stop_on_idle=False, max_batches=2)
+
+    assert w["runs"] == [["1", "2"], ["3"]]
+    assert w["stages"] == [pipeline.STAGE_FULL, pipeline.STAGE_QUALITY]
+    assert w["claimed"] == [True, True] and summary["batches"] == 2
 
 
 def test_gpu_worker_marks_missing_previews_in_quality_stage_without_error(fake_worker, monkeypatch):

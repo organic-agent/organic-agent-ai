@@ -44,3 +44,47 @@ def test_job_run_writes_error_when_pipeline_fails(monkeypatch, tmp_path):
 
     sql, params = conn.executed[0]
     assert "SET error = %s" in sql and params == ("RuntimeError: no vectors", 3)
+
+
+def _failing_run(monkeypatch, conn, exc):
+    monkeypatch.setattr(job_mod.connection, "connect", lambda s: conn)
+    monkeypatch.setattr(job_mod, "load_db", lambda *a, **k: [PhotoRef(photo_id="1", path=None)])
+    monkeypatch.setattr(job_mod, "DbStore", lambda settings, connection: "STORE")
+
+    def boom(*a, **k):
+        raise exc
+
+    monkeypatch.setattr(job_mod.pipeline, "run", boom)
+
+
+def test_job_run_leaves_transient_error_off_the_job(monkeypatch, tmp_path):
+    """Bedrock 제한 같은 일시 오류는 잡에 쓰지 않고 올리기만 한다 — wes 가 실패 큐를 보고 다시 보낸다."""
+    import anthropic
+    from types import SimpleNamespace
+
+    conn = JobConn()
+    throttled = anthropic.RateLimitError(
+        "Too many requests", response=SimpleNamespace(status_code=429, headers={}, request=None), body=None)
+    _failing_run(monkeypatch, conn, throttled)
+
+    with pytest.raises(anthropic.RateLimitError):
+        job_mod.run(7, settings=_settings(tmp_path), job_id=3, llm="LLM")
+
+    assert conn.executed == []                                          # error 를 쓰지 않았다
+
+
+def test_job_run_still_writes_error_for_bad_request(monkeypatch, tmp_path):
+    """다시 보내도 같은 오류(400 대)는 지금처럼 잡에 남겨 곧바로 실패로 닫히게 한다."""
+    import anthropic
+    from types import SimpleNamespace
+
+    conn = JobConn()
+    bad = anthropic.BadRequestError(
+        "invalid schema", response=SimpleNamespace(status_code=400, headers={}, request=None), body=None)
+    _failing_run(monkeypatch, conn, bad)
+
+    with pytest.raises(anthropic.BadRequestError):
+        job_mod.run(7, settings=_settings(tmp_path), job_id=3, llm="LLM")
+
+    sql, params = conn.executed[0]
+    assert "SET error = %s" in sql and params == ("BadRequestError: invalid schema", 3)

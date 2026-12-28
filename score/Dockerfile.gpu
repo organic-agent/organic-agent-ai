@@ -45,15 +45,18 @@ ENV HF_HUB_OFFLINE=1 \
 
 # GPU 손잡이(wes #274 S-6). 기본값(settings.py Knobs)은 Lambda(CPU)용이라, 이 이미지는 GPU 벤치마크(#68)에서 고른 값을 쓴다.
 # 인프라 유닛은 이 값을 넘기지 않는다 — 값의 주인은 여기 하나. 급할 때는 유닛의 `docker run -e` 로 덮는다.
-ENV CLIP_BATCH=32 \
+# CLIP_BATCH 는 묶음 크기이기도 하다 — 한 번에 계산할 때 디코드 스레드가 다음 묶음을 준비하는 동안 GPU 가 지금 묶음을 돈다(#68).
+# 워커 배치(32)와 같으면 배치에 묶음이 하나뿐이라 겹치지 않는다. 그래서 ARNIQA_BATCH 와 같은 8.
+ENV CLIP_BATCH=8 \
     ARNIQA_BATCH=8 \
     SCORE_DECODE_WORKERS=4 \
     SCORE_DOWNLOAD_WORKERS=16 \
     SCORE_FP16=1
 
-# 점수 두 단계(wes #274 2물결, #151). 폴더가 기다리는 CLIP·피사체를 먼저 내고 화질 점수는 뒤에 채운다 — GPU 이미지만 켠다.
-# Lambda(CPU) 폴백은 이 값과 무관하게 한 번에 계산한다. 되돌리기: 이 줄을 0 으로(또는 유닛의 `docker run -e SCORE_SPLIT=0`).
-ENV SCORE_SPLIT=1
+# 점수를 한 번에 계산한다(두 단계를 합침). 두 단계(wes #274 2물결, #151)는 폴더가 기다리는 CLIP 을 먼저 내려던 것인데, 폴더가
+# 더는 GPU 를 기다리지 않는다(wes categorize-waits-for-score=false). 한 번에 계산하면 사진을 한 번 받고 한 번 디코드한다.
+# 두 단계 때 1단계만 끝난 사진은 워커가 1단계 대기가 빌 때 화질 점수로 마저 낸다. 되돌리기: 이 줄을 1 로(유닛의 `docker run -e SCORE_SPLIT=1`).
+ENV SCORE_SPLIT=0
 
 # 얼굴 값(눈 감김 · 웃음)을 MediaPipe 대신 LoRA 측정기로 잰다(#170) — 백본을 구운 이 이미지만. 측정기를 못 올리면 MediaPipe 로 물러난다.
 # 되돌리기: 이 줄을 mediapipe 로(또는 유닛의 `docker run -e SCORE_FACE_SOURCE=mediapipe`).

@@ -1,8 +1,7 @@
 """CATEGORIZE 본체 — 갤러리 단위 구간 · 컨셉 · 2층 그룹 · 이름. **torch 없음** (numpy · scipy · Bedrock).
 
 입력은 전부 DB(또는 로컬 파일)에 저장된 것이다:
-    E  임베더의 DINOv3 (photo_analysis.embedding)          ← 로컬 데이터셋 모드는 CLIP 이 겸한다
-    C  score 가 저장한 CLIP (photo_analysis.clip_embedding)
+    E  임베더의 DINOv3 (photo_analysis.embedding)          ← 로컬 데이터셋 모드는 CLIP(로컬 파일)이 겸한다
     score 의 원점수 (sub_scores), photos.taken_at · camera
 
     백분위     technical_score · aesthetic_score · sharpness → *_pct (갤러리 안 순위)
@@ -11,7 +10,7 @@
     구간       촬영 시각 공백(없으면 DINOv3 Ward)                  → segment.Segmentation   (service/segment.py)
     1층        구간 타일을 VLM 이 컨셉으로 묶고 이름                → naming.name_concepts   (conceptCount 는 선택)
     2층        1층마다 DINOv3(E) 평균연결 계층 클러스터           → embed_group_id (갤러리 전체에서 유일)
-    → store.write_groups (pct · burst · embed_group · sub_scores 만 — subjects·clip_embedding 은 SCORE 의 것)
+    → store.write_groups (pct · burst · embed_group · sub_scores 만 — subjects·pipeline_version 은 SCORE 의 것)
     → naming.name_details (1층별 2층 이름 · 최근접 · 검증) → concept_assignments
 
 백분위·연사 대표 순위는 화질 점수(score 2단계)가 갤러리 전부에 찼을 때만 매긴다(wes #274 2물결). 한 장이라도 덜 찼으면
@@ -127,17 +126,21 @@ def rank(store: Store, gallery: str, settings: Settings | None = None) -> dict:
     return {"gallery": gallery, "mode": "rank", "ranked": len(rows), "pending": 0, "elapsedSeconds": elapsed}
 
 
-def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) -> tuple[Grouped, CategorizeResult]:
+def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings,
+          require_score: bool = True) -> tuple[Grouped, CategorizeResult]:
     """백분위 · 연사 · 구간을 계산한다. 저장하지 않는다 — embed_group_id 는 1층이 정해진 뒤에 매긴다."""
     started = time.monotonic()
     k = settings.knobs
     result = CategorizeResult(gallery=gallery)
 
-    data = store.read_gallery(gallery)
+    data = store.read_gallery(gallery, require_score=require_score)
     # 운영 7,189장에서 START→그룹 적재가 45.8s 인데 로그가 없어 읽기/계산을 못 나눴다(#111) — 단계별 소요를 남긴다.
-    log.info("[categorize] 갤러리 %s 읽기: %d행 · dinov3 %d · clip %d · %.1fs",
-             gallery, len(data.rows), len(data.embeddings), len(data.clip_embeddings), time.monotonic() - started)
-    scored = {r.photo_id: r for r in data.rows if r.pipeline_version == PIPELINE_VERSION}
+    log.info("[categorize] 갤러리 %s 읽기: %d행 · dinov3 %d · 점수 %d · %.1fs",
+             gallery, len(data.rows), len(data.embeddings),
+             sum(1 for r in data.rows if r.pipeline_version == PIPELINE_VERSION), time.monotonic() - started)
+    # 폴더(1층 · 2층 · 연사)는 DINOv3 · 촬영 시각 · 미리보기만 쓴다 — require_score=False 면 점수(CLIP) 없는 사진도 받는다(wes PIPE 두 갈래).
+    scored = {r.photo_id: r for r in data.rows
+              if r.pipeline_version == PIPELINE_VERSION or (not require_score and r.pipeline_version is None)}
     clips = data.clip_embeddings
     embs = data.embeddings
     if not embs:
@@ -146,7 +149,7 @@ def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) 
         embs = clips
         result.embeddings_source = "clip"
 
-    ordered_refs = [r for r in refs if r.photo_id in scored and r.photo_id in embs and r.photo_id in clips]
+    ordered_refs = [r for r in refs if r.photo_id in scored and r.photo_id in embs]
     missing = len(refs) - len(ordered_refs)
     if missing:
         log.warning("[categorize] 갤러리 %s: 점수나 벡터가 없는 사진 %d장은 제외 — SCORE·임베더가 먼저다", gallery, missing)
@@ -189,13 +192,15 @@ def group(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings) 
 
 
 def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, llm,
-        job_id: int | None = None, concept_count: int | None = None) -> dict:
-    """구간 → 1층(VLM) → 2층 그룹 저장 → 2층 이름. llm 이 None 이면 구간 = 1층, 이름은 skipped."""
+        job_id: int | None = None, concept_count: int | None = None, require_score: bool = True) -> dict:
+    """구간 → 1층(VLM) → 2층 그룹 저장 → 2층 이름. llm 이 None 이면 구간 = 1층, 이름은 skipped.
+
+    require_score=False 면 점수(CLIP)가 아직 없는 사진도 폴더에 넣는다. 순위는 비워 두고 rank 모드가 화질 점수 뒤에 채운다."""
     from categorize.service import naming
 
     started = time.monotonic()
     k = settings.knobs
-    grouped, result = group(store, gallery, refs, settings)
+    grouped, result = group(store, gallery, refs, settings, require_score=require_score)
     units = grouped.segmentation.units
 
     if llm is not None:
@@ -208,10 +213,13 @@ def run(store: Store, gallery: str, refs: list[PhotoRef], settings: Settings, ll
         for i in members:
             concept_of_row[i] = unit_concept[u]
 
+    t_g = time.monotonic()
     embed_group_ids = grouping.detail_groups(grouped.E, concept_of_row, k.group_distance, k.group_frag_share)
     for r, g in zip(grouped.rows, embed_group_ids):
         r.embed_group_id = int(g)
+    t_w = time.monotonic()
     store.write_groups(gallery, grouped.rows)
+    log.info("[timing] 갤러리 %s 2층 묶기 %.2fs · 그룹 적재 %.2fs", gallery, t_w - t_g, time.monotonic() - t_w)
     result.embed_groups = grouping.group_profile(embed_group_ids)
     result.concepts = summary
 

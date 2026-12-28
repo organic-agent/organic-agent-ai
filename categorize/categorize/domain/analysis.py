@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections.abc import Iterator
 from typing import Protocol
 
 import numpy as np
@@ -51,20 +52,23 @@ class ConceptAssignment:
 
 @dataclass
 class GalleryRead:
-    """갤러리 한 번 읽기 — score 가 지난 분석 행과 벡터 두 종류. 파이프라인 한 실행에 한 번만 만든다."""
+    """갤러리 한 번 읽기 — score 가 지난 분석 행과 벡터. 파이프라인 한 실행에 한 번만 만든다."""
 
     rows: list[PhotoAnalysis]                 # pipeline_version 있는 행, 화면 순(display_order, id)
     embeddings: dict[str, np.ndarray]         # DINOv3 — 없으면 빈 dict(로컬 데이터셋 모드)
-    clip_embeddings: dict[str, np.ndarray]    # CLIP ViT-L/14
+    clip_embeddings: dict[str, np.ndarray]    # CLIP ViT-L/14 — 로컬 데이터셋 모드에서만(DB 는 저장하지 않는다, wes V54)
 
 
 # ── 인터페이스 ───────────────────────────────────────────────────────────────
 class Store(Protocol):
-    def read_gallery(self, gallery: str) -> GalleryRead: ...
+    def read_gallery(self, gallery: str, require_score: bool = True) -> GalleryRead: ...
     def write_groups(self, gallery: str, rows: list[PhotoAnalysis]) -> None: ...
     def write_ranks(self, gallery: str, rows: list[PhotoAnalysis]) -> None: ...
     def write_assignments(self, gallery: str, job_id: int | None,
                           rows: list[ConceptAssignment]) -> None: ...
     def preview_paths(self, gallery: str, photo_ids: list[str]) -> dict[str, str]:
         """대표 사진들의 로컬 JPEG 경로. 없는 사진은 빠진다 — 호출자가 nearest 배정으로 넘긴다."""
+        ...
+    def iter_preview_paths(self, gallery: str, photo_ids: list[str]) -> Iterator[tuple[str, str]]:
+        """preview_paths 와 같은 사진을 준비되는 대로 (사진, 경로) 하나씩. 1층 타일이 받기와 겹치려고 쓴다."""
         ...

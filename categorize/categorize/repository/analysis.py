@@ -1,12 +1,13 @@
 """DB 저장소 — `photo_analysis` 와 `concept_assignments` 중 categorize 가 읽고 쓰는 부분.
 
-읽기: `read_gallery` **한 쿼리** — score 의 원점수·subjects·CLIP 1층 라벨(sub_scores)·clip_embedding 과 embedder 의
-embedding(DINOv3) 을 한 번에. 그룹화와 naming 이 같은 결과를 나눠 쓰므로 갤러리당 한 번만 읽는다(7천 장이면 벡터 두 종류 44MB).
+읽기: `read_gallery` **한 쿼리** — score 의 원점수·subjects·CLIP 1층 라벨(sub_scores)과 embedder 의 embedding(DINOv3) 을 한 번에.
+그룹화와 naming 이 같은 결과를 나눠 쓰므로 갤러리당 한 번만 읽는다(7천 장이면 벡터 22MB). CLIP 벡터(clip_embedding)는 읽지 않는다 —
+폴더(1층 · 2층 · 연사)는 DINOv3 만 쓰고(#175), score 는 wes V54 부터 벡터를 저장하지 않는다.
 쓰기: `write_groups`(technical_pct · aesthetic_pct · sub_scores · burst_id · burst_rank · embed_group_id — UPDATE,
 행은 score 가 만들어 두었다), `write_ranks`(rank 모드 — 백분위·순위만)와 `write_assignments`(concept_assignments, job_id 에 매달림).
 `sub_scores` 는 score 와 키를 나눠 쓰므로 통째로 덮지 않고 categorize 의 키(`sharpness_pct` · `rank_reason`)만 갈아 끼운다(wes #274 2물결) —
 덮으면 화질 점수(score 2단계)가 그 사이에 쓴 `technical_score` 등이 지워진다.
-subjects · clip_embedding · pipeline_version 은 score 의 것, embedding · embedding_model 은 embedder 의 것 — 건드리지 않는다.
+subjects · pipeline_version 은 score 의 것, embedding · embedding_model 은 embedder 의 것 — 건드리지 않는다.
 photo_ratings · photo_selection_items 는 읽지도 않는다(CLAUDE.md).
 
 레코드와 `Store` 프로토콜은 domain/analysis.py, 로컬 파일 구현은 repository/local.py.
@@ -17,7 +18,9 @@ from __future__ import annotations
 import json
 import logging
 import math
-from concurrent.futures import ThreadPoolExecutor
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -89,25 +92,32 @@ class DbStore:
 
         preview_key 는 SELECT 한 번으로 모아 받고, 다운로드는 스레드풀로 겹친다. 사진마다 SELECT + GET 을 직렬로 하면
         대표 240장에 10~25초가 들었다 — 왕복 지연이 곧 시간이라 병렬이 답이다. 실패한 사진은 결과에서 빠질 뿐이다."""
+        return dict(self.iter_preview_paths(gallery, photo_ids))
+
+    def iter_preview_paths(self, gallery: str, photo_ids: list[str]) -> Iterator[tuple[str, str]]:
+        """preview_paths 와 같은 사진을 받는 대로 (사진, 경로) 하나씩 내놓는다 — 받기와 그 뒤 계산(1층 타일)을 겹치려고.
+        이미 있는 파일이 먼저, 나머지는 다운로드가 끝난 순서. 실패한 사진은 나오지 않는다."""
         dest_dir = Path(self._settings.work_dir) / str(gallery)
-        out: dict[str, str] = {}
         need: list[str] = []
         for pid in photo_ids:
             dest = dest_dir / f"{pid}.jpg"
             if dest.is_file() and dest.stat().st_size > 0:
-                out[pid] = str(dest)
+                yield pid, str(dest)
             else:
                 need.append(pid)
         if not need or not self._settings.s3_bucket:
-            return out
+            log.info("[timing] 미리보기: 요청 %d장 · 모두 이미 있음", len(photo_ids))
+            return
+        t_sel = time.monotonic()
         with self.conn.cursor() as cur:
             cur.execute(
                 "SELECT id, preview_key FROM photos WHERE id = ANY(%s) AND deleted_at IS NULL AND preview_key IS NOT NULL",
                 ([int(pid) for pid in need],),
             )
             keys = {str(photo_id): key for photo_id, key in cur.fetchall()}
+        t_get = time.monotonic()
         if not keys:
-            return out
+            return
         if self._storage is None:
             from categorize.repository.storage import PreviewStorage
             self._storage = PreviewStorage(self._settings.s3_bucket, max_concurrency=PREVIEW_DOWNLOAD_WORKERS)
@@ -121,20 +131,22 @@ class DbStore:
                 return pid, None
 
         with ThreadPoolExecutor(max_workers=min(PREVIEW_DOWNLOAD_WORKERS, len(keys))) as pool:
-            for pid, path in pool.map(fetch, list(keys)):
+            for done in as_completed([pool.submit(fetch, pid) for pid in keys]):
+                pid, path = done.result()
                 if path is not None:
-                    out[pid] = path
-        return out
+                    yield pid, path
+        log.info("[timing] 미리보기: 요청 %d장 · 이미 있음 %d · 경로 SELECT %.2fs · S3 받기 %d장 %.2fs",
+                 len(photo_ids), len(photo_ids) - len(need), t_get - t_sel, len(keys), time.monotonic() - t_get)
 
     # ── analysis + vectors ──
-    def read_gallery(self, gallery: str) -> GalleryRead:
-        """분석 행과 벡터 두 종류를 **한 쿼리**로. embedding_model 이 섞여 있으면 실패한다 — 다른 공간의 코사인은 무의미."""
+    def read_gallery(self, gallery: str, require_score: bool = True) -> GalleryRead:
+        """분석 행과 DINOv3 벡터를 **한 쿼리**로. embedding_model 이 섞여 있으면 실패한다 — 다른 공간의 코사인은 무의미."""
         cols = ", ".join(f"a.{f}" for f in self.ANALYSIS_FIELDS)
-        # 바이너리로 받는다 — 텍스트면 7천 장 × 768차원 × 2종(≈ 1,100만 개 수)을 문자열로 보내고 파이썬에서 다시 풀어
-        # 읽기 8~11초의 대부분이 된다(R-2-2). 바이너리는 같은 값을 ≈ 1/10 시간에(로컬 1.04 → 0.10초, #274).
+        # 바이너리로 받는다 — 텍스트면 7천 장 × 768차원(그때는 CLIP 까지 2종, ≈ 1,100만 개 수)을 문자열로 보내고 파이썬에서 다시 풀어
+        # 읽기 8~11초의 대부분이 됐다(R-2-2). 바이너리는 같은 값을 ≈ 1/10 시간에(로컬 1.04 → 0.10초, #274).
         with self.conn.cursor(binary=True) as cur:
             cur.execute(
-                f"SELECT a.photo_id, {cols}, a.embedding, a.embedding_model, a.clip_embedding, {_QUALITY_SCORED_SQL} "
+                f"SELECT a.photo_id, {cols}, a.embedding, a.embedding_model, {_QUALITY_SCORED_SQL} "
                 "FROM photo_analysis a JOIN photos p ON p.id = a.photo_id "
                 "WHERE p.gallery_id = %s AND p.deleted_at IS NULL "
                 "ORDER BY p.display_order, p.id",
@@ -143,19 +155,16 @@ class DbStore:
             raw = cur.fetchall()
         rows: list[PhotoAnalysis] = []
         embeddings: dict[str, np.ndarray] = {}
-        clips: dict[str, np.ndarray] = {}
         models: set[str] = set()
         n_cols = len(self.ANALYSIS_FIELDS)
         for r in raw:
             photo_id = str(r[0])
-            embedding, embedding_model, clip, quality_scored = r[1 + n_cols], r[2 + n_cols], r[3 + n_cols], r[4 + n_cols]
+            embedding, embedding_model, quality_scored = r[1 + n_cols], r[2 + n_cols], r[3 + n_cols]
             if embedding is not None:
                 embeddings[photo_id] = np.asarray(embedding, dtype=np.float32)
                 models.add(str(embedding_model))
-            if clip is not None:
-                clips[photo_id] = np.asarray(clip, dtype=np.float32)
             d = dict(zip(("photo_id",) + self.ANALYSIS_FIELDS, r[:1 + n_cols]))
-            if d["pipeline_version"] is None:
+            if d["pipeline_version"] is None and require_score:   # 점수 없이 폴더를 만들 때(wes requireScore=false)는 벡터만 있어도 읽는다
                 continue
             d["photo_id"] = photo_id
             d["sub_scores"] = dict(d["sub_scores"] or {})
@@ -168,7 +177,7 @@ class DbStore:
             raise RuntimeError(
                 f"gallery {gallery}: embedding_model이 섞여 있다 {sorted(models)} — "
                 "임베더 force 재실행으로 한 모델로 맞춘 뒤 분석하라")
-        return GalleryRead(rows=rows, embeddings=embeddings, clip_embeddings=clips)
+        return GalleryRead(rows=rows, embeddings=embeddings, clip_embeddings={})
 
     def write_groups(self, gallery: str, rows: list[PhotoAnalysis]) -> None:
         """CATEGORIZE 의 컬럼만 UPDATE — 행은 score 가 만들어 두었다. 순위가 없으면(화질 점수가 덜 참) 백분위·순위는 NULL 로 둔다."""
